@@ -26,9 +26,13 @@ pnpm-debug.log*
 
 # Local databases & runtime artifacts
 *.db
+*.db-shm
+*.db-wal
+*.db-journal
 *.sqlite
 *.sqlite3
 *.sqlite*
+backend/data/
 *.log
 logs/
 

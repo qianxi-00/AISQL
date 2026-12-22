@@ -1,0 +1,129 @@
+# MySQL 8.4 只读问数 Few-Shot 示例（已实库验证）
+dialect: mysql
+
+examples:
+  - question: "统计当前在矫对象按管理级别和矫正类别的分布人数"
+    tables: ["t_sj_prisonerinfo"]
+    sql: |
+      SELECT
+        COALESCE(
+          CASE inmates_type
+            WHEN 1 THEN '普通管理'
+            WHEN 2 THEN '重点/严格管理'
+            WHEN 3 THEN '特殊管理'
+          END,
+          '未分级'
+        ) AS manage_level,
+        CASE
+          WHEN jzlb IN ('01', '1', '管制') THEN '管制'
+          WHEN jzlb IN ('02', '2', '缓刑') THEN '缓刑'
+          WHEN jzlb IN ('03', '3', '假释') THEN '假释'
+          WHEN jzlb IN ('04', '4', '暂予监外执行') THEN '暂予监外执行'
+          WHEN jzlb IS NULL OR TRIM(jzlb) = '' THEN '未填写'
+          ELSE '其他'
+        END AS jzlb_norm,
+        COUNT(*) AS cnt
+      FROM t_sj_prisonerinfo
+      WHERE is_del = 0 AND correction_status = '11'
+      GROUP BY manage_level, jzlb_norm
+      ORDER BY cnt DESC
+      LIMIT 100
+
+  - question: "查询在矫人员罪名排名前10及人数"
+    tables: ["t_sj_prisonerinfo", "t_sj_terminal_dict"]
+    sql: |
+      SELECT
+        COALESCE(d.name, p.charge, '未填写') AS charge_name,
+        COUNT(*) AS cnt
+      FROM t_sj_prisonerinfo p
+      LEFT JOIN t_sj_terminal_dict d
+        ON d.type = 'ZM' AND d.code = p.charge
+      WHERE p.is_del = 0 AND p.correction_status = '11'
+      GROUP BY charge_name
+      ORDER BY cnt DESC
+      LIMIT 10
+
+  - question: "统计各区县当前在矫人数排名"
+    tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo"]
+    sql: |
+      SELECT
+        COALESCE(s.org_area, '未归属区') AS district_name,
+        COUNT(*) AS cnt
+      FROM t_sj_prisonerinfo p
+      LEFT JOIN t_sfdn_prisonerinfo s
+        ON p.id = s.prisonerinfo_id AND s.del = 0
+      WHERE p.is_del = 0 AND p.correction_status = '11'
+      GROUP BY district_name
+      ORDER BY cnt DESC
+      LIMIT 50
+
+  - question: "统计近6个月在矫对象的月度考核达标人数和平均学习时长"
+    tables: ["t_sj_prisonerinfo_detail"]
+    sql: |
+      SELECT
+        time AS stat_month,
+        COUNT(*) AS person_cnt,
+        SUM(CASE WHEN pass = 1 THEN 1 ELSE 0 END) AS pass_cnt,
+        ROUND(AVG(CAST(JSON_UNQUOTE(JSON_EXTRACT(json, '$.studyTime')) AS DECIMAL(10, 2))), 2) AS avg_study_time
+      FROM t_sj_prisonerinfo_detail
+      WHERE time >= '2026-07' AND JSON_VALID(json) = 1
+      GROUP BY stat_month
+      ORDER BY stat_month DESC
+      LIMIT 12
+
+  - question: "统计已解矫、移出和终止矫正的人数分布"
+    tables: ["t_sj_prisonerinfo"]
+    sql: |
+      SELECT
+        COALESCE(end_type, 'UNKNOWN') AS end_type_norm,
+        COUNT(*) AS cnt
+      FROM t_sj_prisonerinfo
+      WHERE is_del = 1
+      GROUP BY end_type_norm
+      ORDER BY cnt DESC
+      LIMIT 20
+
+  - question: "统计请假外出按外出类别和请假状态的记录数"
+    tables: ["t_sj_leave_record"]
+    sql: |
+      SELECT
+        CASE WHEN leave_type = '' OR leave_type IS NULL THEN '未分类' ELSE leave_type END AS leave_type_norm,
+        CASE leave_status WHEN 1 THEN '请假中' WHEN 2 THEN '已销假' ELSE '未知' END AS leave_state,
+        COUNT(*) AS cnt
+      FROM t_sj_leave_record
+      WHERE `delete` = 0 AND status = 0
+      GROUP BY leave_type_norm, leave_state
+      ORDER BY cnt DESC
+      LIMIT 50
+
+  - question: "按月统计每日定位汇总中的缺卡、超时与越界人天数"
+    tables: ["t_sj_localinfo_check"]
+    sql: |
+      SELECT
+        DATE_FORMAT(time, '%Y-%m') AS stat_month,
+        COUNT(*) AS check_days,
+        SUM(CASE WHEN submit = 0 THEN 1 ELSE 0 END) AS missing_days,
+        SUM(CASE WHEN out_time = 1 THEN 1 ELSE 0 END) AS overtime_days,
+        SUM(CASE WHEN out_city = 1 THEN 1 ELSE 0 END) AS out_city_days
+      FROM t_sj_localinfo_check
+      WHERE status = 0
+      GROUP BY stat_month
+      ORDER BY stat_month DESC
+      LIMIT 12
+
+  - question: "统计公益活动和集中教育的开展场次与参与人次"
+    tables: ["t_sj_community_task", "t_sj_user_community"]
+    sql: |
+      SELECT
+        CASE t.type
+          WHEN 1 THEN '社区服务(公益活动)'
+          WHEN 2 THEN '集中教育'
+          ELSE '其他'
+        END AS task_type,
+        COUNT(DISTINCT t.id) AS task_cnt,
+        COUNT(uc.prisonerinfo_id) AS assign_cnt,
+        SUM(CASE WHEN uc.is_get IN (1, 2) THEN 1 ELSE 0 END) AS joined_cnt
+      FROM t_sj_community_task t
+      LEFT JOIN t_sj_user_community uc ON t.id = uc.task_id
+      GROUP BY t.type
+      LIMIT 20

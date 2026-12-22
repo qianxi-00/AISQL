@@ -1,0 +1,137 @@
+# 社区矫正智能问数：主题目录、首页 KPI 模板与 48 项危险性评估指标定义
+
+overview_meta:
+  title: "社区矫正数据助手"
+  greeting: "你好，我是 智能问数 助手"
+  description: "支持查询在矫人数、人员画像、日常定位与监管、收解矫变更、矫正方案、危险性评估与指标分布；提问可带姓名、区划或日期。"
+  subtitle: "广州社区矫正数据概览 · 广州市司法局"
+
+overview_kpis:
+  - id: in_correction
+    label: "当前在矫人数"
+    unit: "人"
+    prompt: "本月在矫概况和各区在矫排名"
+    data_status: "live"
+  - id: monthly_new
+    label: "本月新增"
+    unit: "人"
+    prompt: "本月新增在矫对象与增加来源"
+    data_status: "live"
+  - id: monthly_reduced
+    label: "本月减少"
+    unit: "人"
+    prompt: "本月人员减少与执行地变更统计"
+    data_status: "live"
+  - id: location_alerts
+    label: "本月定位异常"
+    unit: "次"
+    prompt: "本月定位预警概况"
+    data_status: "live"
+  - id: risk_assessments
+    label: "风险等级已评"
+    unit: "人"
+    prompt: "本月危险性评估次数、风险等级和评估报告"
+    data_status: "partial"
+
+themes:
+  - id: overview
+    label: "在矫概览"
+    prompt: "本月在矫概况和各区在矫排名"
+    data_status: "live"
+  - id: change
+    label: "收解矫与执行地变更"
+    prompt: "本季度收解矫、迁入迁出和减少原因"
+    data_status: "live"
+  - id: portrait
+    label: "人员画像"
+    prompt: "全市在矫对象矫正类别分布"
+    data_status: "live"
+  - id: supervision
+    label: "日常监管"
+    prompt: "本月日常监管、教育活动和电话报告统计"
+    data_status: "live"
+  - id: location
+    label: "定位与预警"
+    prompt: "本月定位预警概况和各区定位明细"
+    data_status: "live"
+  - id: investigation
+    label: "调查评估"
+    prompt: "本月调查评估概况与委托来源"
+    data_status: "pending_source"
+  - id: plan
+    label: "矫正方案"
+    prompt: "查询矫正方案概况与执行情况"
+    data_status: "pending_source"
+  - id: risk
+    label: "危险性评估"
+    prompt: "本月危险性评估次数、风险等级和评估报告"
+    data_status: "partial"
+  - id: indicator
+    label: "指标分布"
+    prompt: "本月危险性评估指标：文化程度的数量和占比"
+    data_status: "partial"
+
+# 48 项危险性评估三级指标（7 大一级分类，取自原型规范）
+indicator_groups:
+  - group: "一、个人基本情况"
+    items:
+      - { code: "ind_01", label: "1. 年龄", live_field: "age" }
+      - { code: "ind_02", label: "2. 文化程度", live_field: "whcd" }
+      - { code: "ind_03", label: "3. 孤儿，或在单亲家庭、留守家庭长大" }
+      - { code: "ind_04", label: "4. 退学或辍学" }
+  - group: "二、犯罪情况"
+    items:
+      - { code: "ind_05", label: "5. 调查评估情况" }
+      - { code: "ind_06", label: "6. 矫正类型", live_field: "jzlb" }
+      - { code: "ind_07", label: "7. 矫正期限", live_field: "term" }
+      - { code: "ind_08", label: "8. 再犯罪风险较高的犯罪", live_field: "charge_top" }
+      - { code: "ind_09", label: "9. 危害国家安全、涉黑涉恶、恐怖活动和极端主义犯罪" }
+      - { code: "ind_10", label: "10. 涉邪教犯罪" }
+      - { code: "ind_11", label: "11. 涉毒品犯罪" }
+      - { code: "ind_12", label: "12. 涉非访、缠访、闹访相关犯罪" }
+      - { code: "ind_13", label: "13. 入矫时未认罪或未悔罪" }
+      - { code: "ind_14", label: "14. 有蓄意、蓄谋的故意犯罪" }
+      - { code: "ind_15", label: "15. 系共同犯罪的主犯" }
+      - { code: "ind_16", label: "16. 累犯" }
+      - { code: "ind_17", label: "17. 前科、劣迹" }
+      - { code: "ind_18", label: "18. 具有自首或立功情节" }
+      - { code: "ind_19", label: "19. 未取得谅解，或未足额退赔/退赃/缴纳罚金" }
+  - group: "三、居所情况"
+    items:
+      - { code: "ind_20", label: "20. 无固定居所" }
+  - group: "四、家庭关系和变故"
+    items:
+      - { code: "ind_21", label: "21. 独自居住" }
+      - { code: "ind_22", label: "22. 与共同居住人关系不融洽" }
+      - { code: "ind_23", label: "23. 家庭成员等不具备或不愿意协助监管" }
+      - { code: "ind_24", label: "24. 在矫期间家庭重大变化" }
+  - group: "五、劳动技能生活困难"
+    items:
+      - { code: "ind_25", label: "25. 从事与原判犯罪关联工作或活动" }
+      - { code: "ind_26", label: "26. 工作情况" }
+      - { code: "ind_27", label: "27. 个人或家庭经济收入" }
+      - { code: "ind_28", label: "28. 有债务" }
+      - { code: "ind_29", label: "29. 本人或家庭成员有残疾、重病等致贫因素" }
+  - group: "六、社会交往"
+    items:
+      - { code: "ind_30", label: "30. 与同案犯共同居住或居住在同一地区" }
+      - { code: "ind_31", label: "31. 与被害人居住在同一小区（自然村）" }
+      - { code: "ind_32", label: "32. 与他人存在情感/经济/邻里/劳动等矛盾纠纷" }
+      - { code: "ind_33", label: "33. 酗酒或者沉迷网络、赌博等" }
+      - { code: "ind_34", label: "34. 吸毒或有吸毒史、滥用未列管成瘾性物质等" }
+      - { code: "ind_35", label: "35. 经常性出入酒吧、夜总会、私人会所等娱乐场所" }
+      - { code: "ind_36", label: "36. 有抑郁、焦虑等心理异常" }
+      - { code: "ind_37", label: "37. 有精神疾病" }
+      - { code: "ind_38", label: "38. 与他人不交流、独来独往、性格孤僻" }
+      - { code: "ind_39", label: "39. 有暴力倾向" }
+      - { code: "ind_40", label: "40. 在矫正期间反复申诉、信访" }
+      - { code: "ind_41", label: "41. 厌恨社会，或扬言报复他人、社会" }
+  - group: "七、在矫期间表现"
+    items:
+      - { code: "ind_42", label: "42. 拒绝接受矫正" }
+      - { code: "ind_43", label: "43. 因违反监督管理规定受到训诫、警告、治安管理处罚" }
+      - { code: "ind_44", label: "44. 无故夜不归宿或夜间活动异常三次以上" }
+      - { code: "ind_45", label: "45. 态度恶劣、滋扰辱骂工作人员（未受处罚处分）" }
+      - { code: "ind_46", label: "46. 违反法律法规受到行政拘留、司法拘留" }
+      - { code: "ind_47", label: "47. 拟提请收监执行或因涉嫌新罪、漏罪受到调查" }
+      - { code: "ind_48", label: "48. 综合评判（在矫期间表现综合评定）", live_field: "tag_performance" }
