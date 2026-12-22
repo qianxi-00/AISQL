@@ -1,0 +1,38 @@
+# AISQL Deployment Orchestration (Placeholder Framework)
+# Usage: docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
+# All secrets, database connections, and host ports must come from an external .env file.
+
+services:
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: aisql-backend
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      APP_ENV: ${APP_ENV:-test}
+      DEBUG_TRACE: ${DEBUG_TRACE:-true}
+      BACKEND_PORT: ${BACKEND_PORT:-8100}
+    ports:
+      - "${DEPLOY_BACKEND_PORT:-38101}:${BACKEND_PORT:-8100}"
+    networks:
+      - aisql-net
+
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    container_name: aisql-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${DEPLOY_FRONTEND_PORT:-38100}:80"
+    networks:
+      - aisql-net
+
+networks:
+  aisql-net:
+    driver: bridge
