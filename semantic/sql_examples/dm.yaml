@@ -1,0 +1,47 @@
+# 达梦（DM8）信创方言只读问数 Few-Shot 示例（预留多方言适配）
+dialect: dm
+
+examples:
+  - question: "查询在矫人员罪名排名前10及人数"
+    tables: ["t_sj_prisonerinfo", "t_sj_terminal_dict"]
+    sql: |
+      SELECT
+        COALESCE(d.name, p.charge, '未填写') AS charge_name,
+        COUNT(*) AS cnt
+      FROM t_sj_prisonerinfo p
+      LEFT JOIN t_sj_terminal_dict d
+        ON d.type = 'ZM' AND d.code = p.charge
+      WHERE p.is_del = 0 AND p.correction_status = '11'
+      GROUP BY COALESCE(d.name, p.charge, '未填写')
+      ORDER BY cnt DESC
+      FETCH FIRST 10 ROWS ONLY
+
+  - question: "统计请假外出按外出类别和请假状态的记录数"
+    tables: ["t_sj_leave_record"]
+    sql: |
+      SELECT
+        CASE WHEN leave_type = '' OR leave_type IS NULL THEN '未分类' ELSE leave_type END AS leave_type_norm,
+        CASE leave_status WHEN 1 THEN '请假中' WHEN 2 THEN '已销假' ELSE '未知' END AS leave_state,
+        COUNT(*) AS cnt
+      FROM t_sj_leave_record
+      WHERE "delete" = 0 AND status = 0
+      GROUP BY
+        CASE WHEN leave_type = '' OR leave_type IS NULL THEN '未分类' ELSE leave_type END,
+        CASE leave_status WHEN 1 THEN '请假中' WHEN 2 THEN '已销假' ELSE '未知' END
+      ORDER BY cnt DESC
+      FETCH FIRST 50 ROWS ONLY
+
+  - question: "按月统计每日定位汇总中的缺卡、超时与越界人天数"
+    tables: ["t_sj_localinfo_check"]
+    sql: |
+      SELECT
+        TO_CHAR(time, 'YYYY-MM') AS stat_month,
+        COUNT(*) AS check_days,
+        SUM(CASE WHEN submit = 0 THEN 1 ELSE 0 END) AS missing_days,
+        SUM(CASE WHEN out_time = 1 THEN 1 ELSE 0 END) AS overtime_days,
+        SUM(CASE WHEN out_city = 1 THEN 1 ELSE 0 END) AS out_city_days
+      FROM t_sj_localinfo_check
+      WHERE status = 0
+      GROUP BY TO_CHAR(time, 'YYYY-MM')
+      ORDER BY stat_month DESC
+      FETCH FIRST 12 ROWS ONLY
