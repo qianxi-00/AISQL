@@ -563,7 +563,7 @@ def test_wave4_routing_all_time_duration_semantics_and_single_row_chart(tmp_path
     )
     assert single_scalar is None
 
-    # Multi-row skips *_id / *_code columns when choosing numeric Y-axis metric
+    # Multi-row skips *_id / *_code columns when choosing numeric Y-axis metric and localizes to Chinese
     id_skip_chart = recommend_echarts_block(
         ["leave_record_id", "leave_type", "leave_hours"],
         [
@@ -573,8 +573,132 @@ def test_wave4_routing_all_time_duration_semantics_and_single_row_chart(tmp_path
         title="请假时长排行",
     )
     assert id_skip_chart is not None
-    assert id_skip_chart["y_field"] == "leave_hours"
+    assert id_skip_chart["y_field"] == "请假时长（小时）"
+    assert id_skip_chart["series"][0]["name"] == "请假时长（小时）"
     assert id_skip_chart["series"][0]["data"][0]["value"] == 192.0
+
+
+def test_wave5_strict_llm_routing_and_full_chinese_localization(tmp_path: Path) -> None:
+    """Verify #56 fixes: freeform queries never hijacked when LLM configured; 100% Chinese headers/enums/grouped-bar/summary."""
+    import re
+    from app.agent.graph import (
+        build_text2sql_summary,
+        localize_cell_value,
+        localize_column_label,
+        localize_query_result,
+        recommend_echarts_block,
+    )
+
+    # 1. Localization unit checks
+    assert localize_column_label("cnt") == "数量"
+    assert localize_column_label("total_cnt") == "总人数"
+    assert localize_column_label("org_area") == "所属区县"
+    assert localize_column_label("时长_小时") == "时长（小时）"
+    assert re.search(r"[\u4e00-\u9fff]", localize_column_label("totally_unknown_xyz", is_numeric=True))
+    assert re.search(r"[\u4e00-\u9fff]", localize_column_label("totally_unknown_abc", is_numeric=False))
+
+    assert localize_cell_value("NORMAL_EXPIRE") == "正常期满解矫"
+    assert localize_cell_value("TRANSFER") == "执行地变更移出"
+    assert localize_cell_value("TERMINATE") == "终止矫正"
+    assert localize_cell_value("SUSPEND") == "中止矫正"
+    assert localize_cell_value("PASS") == "达标"
+    assert localize_cell_value("FAIL") == "未达标"
+    assert localize_cell_value("UNKNOWN") == "未分类"
+    assert localize_cell_value(None, is_numeric_col=False) == "未填写"
+
+    # 2. Multi-dimensional 3-column SPARSE result (missing cell ('白云区', '特殊管理')) -> grouped multi-series bar chart
+    cols = ["org_area", "manage_level", "cnt"]
+    raw_rows = [
+        {"org_area": "天河区", "manage_level": "普通管理", "cnt": 16},
+        {"org_area": "天河区", "manage_level": "特殊管理", "cnt": 3},
+        {"org_area": "白云区", "manage_level": "普通管理", "cnt": 8},
+    ]
+    zh_labels, loc_rows, col_map = localize_query_result(cols, raw_rows)
+    assert zh_labels == ["所属区县", "管理级别", "数量"]
+    grouped_chart = recommend_echarts_block(cols, loc_rows, title="各区管理级别分布", col_labels=col_map)
+    assert grouped_chart is not None
+    assert grouped_chart["chart_type"] == "bar"
+    assert grouped_chart["x_field"] == "所属区县"
+    assert grouped_chart["y_field"] == "数量"
+    assert [s["name"] for s in grouped_chart["series"]] == ["普通管理", "特殊管理"]
+    # Verify missing ('白云区', '特殊管理') cleanly fills 0 instead of raising KeyError
+    special_series = next(s for s in grouped_chart["series"] if s["name"] == "特殊管理")
+    assert {"name": "白云区", "value": 0} in special_series["data"]
+
+    summary = build_text2sql_summary(cols, loc_rows, col_map)
+    assert "天河区" in summary and "16" in summary
+
+    # 3. Strict LLM-configured routing: all 5 user freeform questions MUST go to text2sql!
+    settings = _make_settings(tmp_path, debug_trace=True, db_configured=True)
+    settings.llm_api_key = "test-mock-key-for-routing"
+    app = create_app(settings)
+    with TestClient(app) as client:
+        container = app.state.container
+
+        def fake_llm(prompt: str) -> str:
+            return (
+                "<reasoning>测试生成中文别名查询</reasoning>"
+                "<sql>SELECT COALESCE(end_type, 'UNKNOWN') AS end_type, COUNT(*) AS cnt "
+                "FROM t_sj_prisonerinfo WHERE is_del = 1 GROUP BY end_type LIMIT 10</sql>"
+            )
+
+        def fake_execute(sql: str, params: dict[str, Any] | None = None, timeout_sec: int | None = None):
+            if "MAX(time)" in sql:
+                return QueryExecutionResult(["max_d"], [{"max_d": "2026-12-22"}], 1, 1)
+            return QueryExecutionResult(
+                ["end_type", "cnt"],
+                [
+                    {"end_type": "NORMAL_EXPIRE", "cnt": 36},
+                    {"end_type": "TRANSFER", "cnt": 16},
+                    {"end_type": "TERMINATE", "cnt": 2},
+                ],
+                3,
+                2,
+            )
+
+        container.agent._call_llm = fake_llm  # type: ignore[method-assign]
+        container.db.execute_readonly = fake_execute  # type: ignore[method-assign]
+
+        freeform_questions = [
+            "按罪名统计当前在矫人数排名前 8 的罪名及各自人数",
+            "统计各个司法所当前在矫人数排名前 10 的司法所名单",
+            "统计公益活动和集中教育任务发布次数最多的前 6 个月份",
+            "统计 2026 年每个月新入矫人数变化趋势",
+            "查询历史上状态变更申请中移出、中止、终止各自的数量对比",
+        ]
+        for q in freeform_questions:
+            r = client.post("/api/v1/chat/stream", json={"question": q, "debug_trace": True})
+            assert r.status_code == 200
+            ev = _parse_sse(r.text)
+            route_tr = next(e for e in ev if e["type"] == "trace" and e["step"] == "route")
+            assert route_tr["detail"]["route"] == "text2sql", f"Hijacked by theme: {q} -> {route_tr['detail']}"
+            # Verify backend Chinese localization translated English columns & enum values
+            card = next(e["card"] for e in ev if e["type"] == "card")
+            tbl_blk = next(b for b in card["blocks"] if b["type"] == "table")
+            assert [c["label"] for c in tbl_blk["columns"]] == ["结束类型", "数量"]
+            assert tbl_blk["rows"][0]["end_type"] == "正常期满解矫"
+            assert tbl_blk["rows"][1]["end_type"] == "执行地变更移出"
+            assert tbl_blk["rows"][2]["end_type"] == "终止矫正"
+            assert "正常期满解矫" in card["summary"]
+
+        # Preset prompts, short direct themes, and person lookups MUST still route to theme
+        theme_questions = [
+            ("本月在矫概况和各区在矫排名", "overview"),
+            ("本月危险性评估指标：文化程度的数量和占比", "indicator"),
+            ("天河区本月在矫概况", "overview"),
+            ("那日常监管情况呢", "supervision"),
+            ("查看当前在矫概览", "overview"),
+            ("指标分布", "indicator"),
+            ("查无此人测试甲近一个月定位", "location"),
+        ]
+        for q, expected_tid in theme_questions:
+            r = client.post("/api/v1/chat/stream", json={"question": q, "debug_trace": True})
+            assert r.status_code == 200
+            ev = _parse_sse(r.text)
+            route_tr = next(e for e in ev if e["type"] == "trace" and e["step"] == "route")
+            assert route_tr["detail"]["route"] == "theme", f"Expected theme for {q}, got {route_tr['detail']}"
+            assert route_tr["detail"]["theme_id"] == expected_tid
+
 
     # 3. Q1~Q5 all route to text2sql, while preset indicator prompt stays theme(indicator)
     app = create_app(_make_settings(tmp_path, debug_trace=True))

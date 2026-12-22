@@ -91,6 +91,100 @@ export function formatNumberDisplay(value: string | number | null | undefined): 
   return value
 }
 
+const ENUM_VALUE_ZH_MAP: Record<string, string> = {
+  NORMAL_EXPIRE: '正常期满解矫',
+  TRANSFER: '执行地变更移出',
+  TERMINATE: '终止矫正',
+  SUSPEND: '中止矫正',
+  PASS: '达标',
+  FAIL: '未达标',
+  UNKNOWN: '未分类',
+  NULL: '未填写',
+  NONE: '未填写',
+  N_A: '未填写',
+}
+
+const FIELD_ALIAS_ZH_MAP: Record<string, string> = {
+  cnt: '数量',
+  count: '数量',
+  total: '总计',
+  total_cnt: '总数量',
+  person_cnt: '人数',
+  pass_cnt: '达标数',
+  fail_cnt: '未达标数',
+  alert_cnt: '异常次数',
+  apply_cnt: '申请次数',
+  org_area: '区县',
+  district_name: '区县',
+  area_name: '区县',
+  org_name: '机构名称',
+  dept_name: '机构名称',
+  office_name: '司法所',
+  manage_level: '管理级别',
+  risk_level: '风险等级',
+  end_type: '结束类型',
+  change_type: '变更类型',
+  leave_type: '请假类型',
+  leave_hours: '请假时长（小时）',
+  duration: '时长',
+  stat_month: '统计月份',
+  month: '月份',
+  stat_date: '统计日期',
+  charge: '罪名',
+  charge_name: '罪名',
+  jzlb: '矫正类别',
+  correction_type: '矫正类别',
+  rate: '占比',
+  percent: '占比',
+  ratio: '占比',
+  value: '数量',
+  label: '类别',
+  name: '名称',
+  status: '状态',
+}
+
+const PURE_ENGLISH_IDENTIFIER = /^[A-Za-z][A-Za-z0-9_ -]*$/
+
+/**
+ * 前端展示级中文化兜底：
+ * - 映射残留的英文枚举码（NORMAL_EXPIRE/TRANSFER/TERMINATE/SUSPEND 等）
+ * - 映射残留的英文统计字段名（cnt/org_area/manage_level 等）
+ * - 清理面向业务用户的 TOP N / KPI 字样
+ */
+export function localizeDisplayText(
+  raw: string | number | null | undefined,
+  fallbackIfPureEnglish?: string,
+): string {
+  if (raw === null || raw === undefined) return ''
+  const str = String(raw).trim()
+  if (!str) return ''
+
+  const upperKey = str.toUpperCase().replace(/[^A-Z0-9]+/g, '_')
+  if (ENUM_VALUE_ZH_MAP[upperKey]) {
+    return ENUM_VALUE_ZH_MAP[upperKey]
+  }
+
+  const lowerKey = str.toLowerCase().replace(/\s+/g, '_')
+  if (FIELD_ALIAS_ZH_MAP[lowerKey]) {
+    return FIELD_ALIAS_ZH_MAP[lowerKey]
+  }
+
+  let result = str
+    .replace(/\bTOP\s*(\d+)\b/gi, '前 $1 名')
+    .replace(/\bKPI\b/g, '核心指标')
+
+  if (/[\u4e00-\u9fff]/.test(result)) {
+    result = result.replace(/([\u4e00-\u9fff])_([\u4e00-\u9fff]+)/g, '$1（$2）')
+    return result
+  }
+
+  if (fallbackIfPureEnglish && PURE_ENGLISH_IDENTIFIER.test(result)) {
+    return fallbackIfPureEnglish
+  }
+
+  return result
+}
+
 export function formatShanghaiTime(iso?: string): string {
   if (!iso) return ''
   const date = new Date(iso)

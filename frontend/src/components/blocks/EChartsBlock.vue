@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
-import { SQ_PALETTE } from '@/data/fallback'
+import { SQ_PALETTE, localizeDisplayText } from '@/data/fallback'
 import type { EChartsBlockData, EChartsSeriesPoint } from '@/types/api'
 
 const props = defineProps<{
@@ -12,29 +12,39 @@ const containerRef = ref<HTMLDivElement | null>(null)
 let chartInstance: echarts.ECharts | null = null
 let resizeObserver: ResizeObserver | null = null
 
+const localizedTitle = computed(() => localizeDisplayText(props.block.title))
+
 function normalizePoints(data: Array<EChartsSeriesPoint | number>): EChartsSeriesPoint[] {
   return data.map((item, idx) => {
     if (typeof item === 'number') {
-      return { name: String(idx + 1), value: item }
+      return { name: `第 ${idx + 1} 项`, value: item }
     }
+    const rawName = item.name ?? `第 ${idx + 1} 项`
     return {
-      name: String(item.name ?? idx + 1),
+      name: localizeDisplayText(rawName, `分类 ${idx + 1}`),
       value: Number(item.value) || 0,
     }
   })
 }
 
+function resolveSeriesName(rawName: string | undefined, fallback: string): string {
+  const localized = localizeDisplayText(rawName, fallback)
+  return localized || fallback
+}
+
 function buildOption(block: EChartsBlockData): echarts.EChartsOption {
   const palette = [...SQ_PALETTE]
+  const unit = block.unit || ''
   const firstSeries = block.series[0]
   const firstPoints = firstSeries ? normalizePoints(firstSeries.data) : []
 
   if (block.chart_type === 'pie') {
+    const pieSeriesName = resolveSeriesName(firstSeries?.name || block.title, '分布')
     return {
       color: palette,
       tooltip: {
         trigger: 'item',
-        formatter: `{b}: {c}${block.unit || ''} ({d}%)`,
+        formatter: `{b}：{c}${unit}（{d}%）`,
       },
       legend: {
         type: 'scroll',
@@ -45,7 +55,7 @@ function buildOption(block: EChartsBlockData): echarts.EChartsOption {
       },
       series: [
         {
-          name: firstSeries?.name || block.title || '分布',
+          name: pieSeriesName,
           type: 'pie',
           radius: ['42%', '70%'],
           center: ['36%', '50%'],
@@ -63,26 +73,37 @@ function buildOption(block: EChartsBlockData): echarts.EChartsOption {
   const categories = firstPoints.map((p) => p.name)
   const isLine = block.chart_type === 'line'
   const manyLabels = categories.length > 7
+  const normalizedSeries = block.series.map((s) => ({
+    name: resolveSeriesName(s.name, '数量'),
+    values: normalizePoints(s.data).map((p) => p.value),
+  }))
+  const showLegend = normalizedSeries.length >= 1
 
   return {
     color: palette,
     tooltip: {
       trigger: 'axis',
       axisPointer: { type: isLine ? 'line' : 'shadow' },
+      valueFormatter: (value) => {
+        const num = Number(value)
+        const text = Number.isFinite(num) ? num.toLocaleString('zh-CN') : String(value ?? '--')
+        return unit ? `${text} ${unit}` : text
+      },
     },
-    legend:
-      block.series.length > 1
-        ? {
-            top: 0,
-            right: 8,
-            textStyle: { color: '#344b69', fontSize: 12 },
-          }
-        : undefined,
+    legend: showLegend
+      ? {
+          type: 'scroll',
+          top: 0,
+          right: 8,
+          data: normalizedSeries.map((s) => s.name),
+          textStyle: { color: '#344b69', fontSize: 12 },
+        }
+      : undefined,
     grid: {
-      top: block.series.length > 1 ? 34 : 18,
+      top: showLegend ? 36 : 18,
       left: 12,
       right: 16,
-      bottom: manyLabels ? 36 : 16,
+      bottom: manyLabels ? 38 : 16,
       containLabel: true,
     },
     xAxis: {
@@ -100,11 +121,12 @@ function buildOption(block: EChartsBlockData): echarts.EChartsOption {
     },
     yAxis: {
       type: 'value',
+      name: unit || undefined,
+      nameTextStyle: { color: '#5d7090', fontSize: 11 },
       splitLine: { lineStyle: { color: '#e6eefb', type: 'dashed' } },
       axisLabel: { color: '#5d7090', fontSize: 11 },
     },
-    series: block.series.map((s) => {
-      const pts = normalizePoints(s.data).map((p) => p.value)
+    series: normalizedSeries.map((s) => {
       if (isLine) {
         return {
           name: s.name,
@@ -113,7 +135,7 @@ function buildOption(block: EChartsBlockData): echarts.EChartsOption {
           symbolSize: 6,
           lineStyle: { width: 2.5 },
           areaStyle: { opacity: 0.12 },
-          data: pts,
+          data: s.values,
         }
       }
       return {
@@ -121,7 +143,7 @@ function buildOption(block: EChartsBlockData): echarts.EChartsOption {
         type: 'bar',
         barMaxWidth: 32,
         itemStyle: { borderRadius: [5, 5, 0, 0] },
-        data: pts,
+        data: s.values,
       }
     }),
   }
@@ -163,7 +185,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="sq-block">
-    <h4 v-if="block.title">{{ block.title }}</h4>
+    <h4 v-if="localizedTitle">{{ localizedTitle }}</h4>
     <div class="sq-echarts-box">
       <div ref="containerRef" class="sq-echarts-canvas" />
     </div>

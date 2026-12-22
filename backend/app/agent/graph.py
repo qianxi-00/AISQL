@@ -96,6 +96,269 @@ def extract_xml_sql(content: str) -> tuple[str, str]:
     return strip_sql_fences(content), reasoning
 
 
+# Open analytical intent regex used when LLM is configured to prevent fixed themes from hijacking freeform questions
+_OPEN_ANALYSIS_RE = re.compile(
+    r"按|排|前\s*\d+|最|各|每|分别|对比|趋势|占比|分布|多少|哪些|所有|全部|列表|明细|记录|"
+    r"超过|小于|大于|平均|合计|历史|变化|任务|申请|不同|各自|top|sql",
+    flags=re.IGNORECASE,
+)
+
+_HAS_CHINESE_RE = re.compile(r"[\u4e00-\u9fff]")
+
+_COLUMN_ALIAS_ZH: dict[str, str] = {
+    "cnt": "数量",
+    "count": "数量",
+    "num": "数量",
+    "total": "合计",
+    "total_cnt": "总人数",
+    "total_count": "总计",
+    "person_cnt": "人数",
+    "person_count": "人数",
+    "active_cnt": "在矫人数",
+    "in_correction_cnt": "在矫人数",
+    "pass_cnt": "达标人数",
+    "passed_cnt": "达标人数",
+    "fail_cnt": "未达标人数",
+    "unpass_cnt": "未达标人数",
+    "not_pass_cnt": "未达标人数",
+    "new_cnt": "新增人数",
+    "reduced_cnt": "减少人数",
+    "key_cnt": "重点管理人数",
+    "task_cnt": "任务场次",
+    "assign_cnt": "指派人次",
+    "joined_cnt": "参与人次",
+    "apply_cnt": "申请次数",
+    "leave_cnt": "请假次数",
+    "loc_cnt": "定位次数",
+    "report_cnt": "报告份数",
+    "alert_cnt": "预警次数",
+    "check_days": "监测人天",
+    "full_submit_days": "全达标人天",
+    "missing_days": "缺卡人天",
+    "overtime_days": "超时人天",
+    "out_city_days": "市越界人天",
+    "out_area_days": "区越界人天",
+    "org_area": "所属区县",
+    "district": "所属区县",
+    "district_name": "所属区县",
+    "area_name": "所属区县",
+    "org_name": "司法所",
+    "office_name": "司法所",
+    "dept_name": "司法所",
+    "dept_code": "机构编码",
+    "org_code": "机构编码",
+    "jzjgszsfs": "所属司法所编码",
+    "sqjzrybh": "矫正人员编号",
+    "manage_level": "管理级别",
+    "inmates_type": "管理级别",
+    "jzlb": "矫正类别",
+    "jzlb_norm": "矫正类别",
+    "charge": "罪名",
+    "charge_name": "罪名",
+    "end_type": "结束类型",
+    "end_type_norm": "结束类型",
+    "apply_type": "变更类型",
+    "apply_type_label": "变更类型",
+    "approval_status": "审批状态",
+    "change_scope": "变更范围",
+    "scope_norm": "变更范围",
+    "leave_type": "请假类型",
+    "leave_type_norm": "请假类型",
+    "leave_state": "请假状态",
+    "leave_status": "请假状态",
+    "leave_hours": "请假时长（小时）",
+    "duration_hours": "时长（小时）",
+    "duration": "时长",
+    "hours": "时长（小时）",
+    "stat_month": "月份",
+    "month": "月份",
+    "stat_year": "年份",
+    "year": "年份",
+    "stat_date": "日期",
+    "date": "日期",
+    "time": "时间",
+    "start_time": "开始时间",
+    "end_time": "结束时间",
+    "create_time": "创建时间",
+    "update_time": "更新时间",
+    "record_time": "记录时间",
+    "outbound_date": "外呼日期",
+    "check_date": "打卡日期",
+    "rate": "比率",
+    "pass_rate": "达标率",
+    "percent": "占比",
+    "pct": "占比",
+    "ratio": "占比",
+    "avg_study_time": "平均学习时长",
+    "avg_service_time": "平均服务时长",
+    "study_time": "学习时长",
+    "service_time": "服务时长",
+    "sum_loc_records": "定位记录总数",
+    "risk_level": "风险等级",
+    "risk_level_code": "风险等级",
+    "tag_group_name": "标签组",
+    "tag_name": "标签名称",
+    "sex": "性别",
+    "age": "年龄",
+    "whcd": "文化程度",
+    "hyzk": "婚姻状况",
+    "mz": "民族",
+    "real_name": "姓名",
+    "status": "状态",
+    "type": "类型",
+    "source": "来源",
+    "order_type": "审批类型",
+    "id": "记录编号",
+    "leave_record_id": "请假记录编号",
+    "prisoner_id": "对象编号",
+    "prisonerinfo_id": "对象编号",
+    "metric": "指标",
+    "value": "数值",
+    "label": "分类项",
+}
+
+_ENUM_VALUE_ZH: dict[str, str] = {
+    "NORMAL_EXPIRE": "正常期满解矫",
+    "TRANSFER": "执行地变更移出",
+    "TERMINATE": "终止矫正",
+    "SUSPEND": "中止矫正",
+    "APPROVED": "已审批通过",
+    "WITHDRAWN": "已撤回",
+    "SOCIAL_PENDING": "社矫待审批",
+    "SOCIAL_REJECTED": "社矫已驳回",
+    "RECEIVE_PENDING": "接收方待审批",
+    "RECEIVE_REJECTED": "接收方已驳回",
+    "CITY_IN": "市内跨区变更",
+    "PROVINCE_OUT": "跨省变更",
+    "CITY_OUT": "跨市变更",
+    "CITY_IN_DISTRICT": "区内转所",
+    "FINISH": "已办结",
+    "APPROVE": "审批中",
+    "PASS": "达标",
+    "FAIL": "未达标",
+    "UNKNOWN": "未分类",
+    "NULL": "未填写",
+    "NONE": "未填写",
+}
+
+
+def localize_cell_value(val: Any, is_numeric_col: bool = False) -> Any:
+    """Translate English enum codes and null strings to clean Chinese labels while preserving numbers."""
+    if val is None:
+        return 0 if is_numeric_col else "未填写"
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return val
+    if isinstance(val, bool):
+        return "是" if val else "否"
+    s = str(val).strip()
+    if not s:
+        return "未填写"
+    mapped = _ENUM_VALUE_ZH.get(s.upper())
+    if mapped is not None:
+        return mapped
+    return s
+
+
+def localize_column_label(
+    col_name: str,
+    catalog: SemanticCatalog | None = None,
+    is_numeric: bool = False,
+) -> str:
+    """Guarantee a clean Chinese display label for any SQL result column."""
+    raw = str(col_name or "").strip()
+    if not raw:
+        return "统计指标" if is_numeric else "分类项"
+
+    # 1. Already contains Chinese -> polish separator patterns (e.g. 时长_小时 -> 时长（小时）)
+    if _HAS_CHINESE_RE.search(raw):
+        cleaned = re.sub(r"_小时$", "（小时）", raw)
+        cleaned = re.sub(r"_分钟$", "（分钟）", cleaned)
+        cleaned = re.sub(r"_百分比$", "（%）", cleaned)
+        cleaned = re.sub(r"_元$", "（元）", cleaned)
+        cleaned = re.sub(r"_(?:cnt|count|num|name|label)$", "", cleaned, flags=re.IGNORECASE)
+        return cleaned.replace("_", " ").strip() or ("统计指标" if is_numeric else "分类项")
+
+    low = raw.lower()
+    # 2. Direct alias table lookup
+    if low in _COLUMN_ALIAS_ZH:
+        return _COLUMN_ALIAS_ZH[low]
+
+    # 3. SemanticCatalog 40-table column comment lookup
+    if catalog is not None:
+        for tbl in catalog.tables:
+            for col in tbl.get("core_columns", []):
+                if str(col.get("name", "")).lower() == low:
+                    comment = str(col.get("comment", "")).strip()
+                    if comment and _HAS_CHINESE_RE.search(comment):
+                        # Strip parenthetical/colon details to keep table header concise
+                        short = re.split(r"[（(:：，,；;]", comment)[0].strip()
+                        if short and _HAS_CHINESE_RE.search(short):
+                            return short[:14]
+
+    # 4. Stem/keyword fallback
+    if any(tok in low for tok in ("rate", "pct", "percent", "ratio")):
+        return "占比"
+    if any(tok in low for tok in ("hour", "duration")):
+        return "时长（小时）"
+    if any(tok in low for tok in ("avg", "mean")):
+        return "平均值"
+    if any(tok in low for tok in ("sum", "total")):
+        return "合计"
+    if any(tok in low for tok in ("cnt", "count", "num", "qty")):
+        return "数量"
+    if "month" in low:
+        return "月份"
+    if "year" in low:
+        return "年份"
+    if "date" in low:
+        return "日期"
+    if "time" in low:
+        return "时间"
+    if "district" in low or "area" in low:
+        return "所属区县"
+    if "office" in low or "dept" in low or "org" in low:
+        return "所属机构"
+    if "type" in low:
+        return "类型"
+    if "status" in low or "state" in low:
+        return "状态"
+    if "name" in low or "label" in low:
+        return "名称"
+    if low == "id" or low.endswith("_id"):
+        return "编号"
+
+    return "统计指标" if is_numeric else "分类项"
+
+
+def localize_query_result(
+    columns: list[str],
+    rows: list[dict[str, Any]],
+    catalog: SemanticCatalog | None = None,
+) -> tuple[list[str], list[dict[str, Any]], dict[str, str]]:
+    """Return localized Chinese column labels, localized row dicts (keyed by original col), and col->label map."""
+    numeric_flags: dict[str, bool] = {}
+    for col in columns:
+        sample = next((r.get(col) for r in rows if r.get(col) is not None), None)
+        numeric_flags[col] = isinstance(sample, (int, float)) and not isinstance(sample, bool)
+
+    col_to_label: dict[str, str] = {}
+    used_labels: dict[str, int] = {}
+    for col in columns:
+        base_label = localize_column_label(col, catalog=catalog, is_numeric=numeric_flags[col])
+        cnt = used_labels.get(base_label, 0) + 1
+        used_labels[base_label] = cnt
+        final_label = base_label if cnt == 1 else f"{base_label}{cnt}"
+        col_to_label[col] = final_label
+
+    localized_rows: list[dict[str, Any]] = []
+    for r in rows:
+        localized_rows.append(
+            {col: localize_cell_value(r.get(col), is_numeric_col=numeric_flags[col]) for col in columns}
+        )
+
+    return [col_to_label[c] for c in columns], localized_rows, col_to_label
+
+
 def _is_id_column(col_name: str) -> bool:
     low = col_name.strip().lower()
     return (
@@ -103,13 +366,21 @@ def _is_id_column(col_name: str) -> bool:
         or low.endswith("_id")
         or low.endswith("_code")
         or low.endswith("_no")
+        or low.endswith("编号")
     )
 
 
-def recommend_echarts_block(columns: list[str], rows: list[dict[str, Any]], title: str) -> dict[str, Any] | None:
-    """Auto-recommend bar/line/pie chart; never emit a 1-point line chart for single-row results."""
+def recommend_echarts_block(
+    columns: list[str],
+    rows: list[dict[str, Any]],
+    title: str,
+    col_labels: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Auto-recommend bar/line/pie/grouped-bar chart with 100% Chinese labels; never emit a 1-point line chart."""
     if not rows or len(columns) < 2:
         return None
+
+    labels = col_labels or {c: localize_column_label(c) for c in columns}
 
     # Single-row result: never draw a 1-point line chart; compare multiple numeric metric columns as bar chart
     if len(rows) < 2:
@@ -125,19 +396,19 @@ def recommend_echarts_block(columns: list[str], rows: list[dict[str, Any]], titl
                 "type": "echarts",
                 "title": title,
                 "chart_type": "bar",
-                "x_field": "metric",
-                "y_field": "value",
+                "x_field": "指标",
+                "y_field": "数值",
                 "series": [
                     {
-                        "name": "数值",
-                        "data": [{"name": col, "value": row0[col]} for col in metric_cols[:12]],
+                        "name": "统计数值",
+                        "data": [{"name": labels.get(col, col), "value": row0[col]} for col in metric_cols[:12]],
                     }
                 ],
             }
         return None
 
-    # Multi-row result: find first categorical/date column and best numeric metric column (skip ID/code cols first)
-    label_col: str | None = None
+    # Multi-row result: separate categorical/date columns and numeric metric columns (skip ID/code cols first)
+    cat_cols: list[str] = []
     numeric_candidates: list[str] = []
     for col in columns:
         sample = next((r[col] for r in rows if r.get(col) is not None), None)
@@ -146,15 +417,45 @@ def recommend_echarts_block(columns: list[str], rows: list[dict[str, Any]], titl
         if isinstance(sample, (int, float)) and not isinstance(sample, bool):
             numeric_candidates.append(col)
         else:
-            if label_col is None:
-                label_col = col
+            cat_cols.append(col)
 
-    if not label_col or not numeric_candidates:
+    if not cat_cols or not numeric_candidates:
         return None
 
     non_id_metrics = [c for c in numeric_candidates if not _is_id_column(c)]
     num_col = non_id_metrics[0] if non_id_metrics else numeric_candidates[0]
+    metric_label = labels.get(num_col, num_col)
 
+    # Multi-dimensional grouped bar chart when 2 categorical columns + numeric metric (e.g. 区县 × 管理级别 × 人数)
+    if len(cat_cols) >= 2:
+        x_col, grp_col = cat_cols[0], cat_cols[1]
+        x_vals = list(dict.fromkeys(str(r.get(x_col) or "未分类") for r in rows))[:15]
+        grp_vals = list(dict.fromkeys(str(r.get(grp_col) or "未分类") for r in rows))
+        if 2 <= len(grp_vals) <= 8 and len(x_vals) >= 2:
+            pivot: dict[tuple[str, str], float] = {}
+            for r in rows:
+                xk = str(r.get(x_col) or "未分类")
+                gk = str(r.get(grp_col) or "未分类")
+                val = r.get(num_col) or 0
+                pivot[(xk, gk)] = pivot.get((xk, gk), 0) + (float(val) if isinstance(val, (int, float)) else 0)
+            series_list = []
+            for gk in grp_vals:
+                data_points = []
+                for xk in x_vals:
+                    v = pivot.get((xk, gk), 0)
+                    num_v = int(v) if float(v).is_integer() else round(float(v), 2)
+                    data_points.append({"name": xk, "value": num_v})
+                series_list.append({"name": gk, "data": data_points})
+            return {
+                "type": "echarts",
+                "title": title,
+                "chart_type": "bar",
+                "x_field": labels.get(x_col, x_col),
+                "y_field": metric_label,
+                "series": series_list,
+            }
+
+    label_col = cat_cols[0]
     sample_label = str(rows[0].get(label_col, ""))
     is_time = bool(re.match(r"^\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?$", sample_label))
     if is_time:
@@ -172,10 +473,48 @@ def recommend_echarts_block(columns: list[str], rows: list[dict[str, Any]], titl
         "type": "echarts",
         "title": title,
         "chart_type": chart_type,
-        "x_field": label_col,
-        "y_field": num_col,
-        "series": [{"name": num_col, "data": series_data}],
+        "x_field": labels.get(label_col, label_col),
+        "y_field": metric_label,
+        "series": [{"name": metric_label, "data": series_data}],
     }
+
+
+def build_text2sql_summary(
+    columns: list[str],
+    rows: list[dict[str, Any]],
+    col_labels: dict[str, str],
+) -> str:
+    """Build a concise, informative Chinese natural-language summary grounded in real query results."""
+    if not rows:
+        return "已完成实时只读查询，当前条件下暂无匹配记录（0 条）。"
+
+    if len(rows) == 1:
+        parts = [f"{col_labels.get(c, c)}为 {rows[0].get(c)}" for c in columns[:6]]
+        return f"查询结果：{'，'.join(parts)}。"
+
+    # Multi-row: pick first text label column and first non-ID numeric metric column
+    cat_cols = [
+        c
+        for c in columns
+        if not isinstance(next((r.get(c) for r in rows if r.get(c) is not None), None), (int, float))
+    ]
+    num_cols = [
+        c
+        for c in columns
+        if isinstance(next((r.get(c) for r in rows if r.get(c) is not None), None), (int, float))
+        and not isinstance(next((r.get(c) for r in rows if r.get(c) is not None), None), bool)
+    ]
+    metric_col = next((c for c in num_cols if not _is_id_column(c)), num_cols[0] if num_cols else None)
+    if cat_cols and metric_col:
+        lbl_col = cat_cols[0]
+        metric_lbl = col_labels.get(metric_col, metric_col)
+        top_snippets = [
+            f"{r.get(lbl_col)}（{metric_lbl} {r.get(metric_col)}）"
+            for r in rows[:3]
+        ]
+        return f"共查询到 {len(rows)} 条记录，排名前列为：{'、'.join(top_snippets)}。"
+
+    return f"已完成实时只读查询，共返回 {len(rows)} 条统计结果。"
 
 
 class QueryAgent:
@@ -350,21 +689,53 @@ class QueryAgent:
         has_domain = any(h in q for h in _DOMAIN_HINTS) or bool(_TABLE_LITERAL_RE.search(q))
         is_greeting = any(p in q_lower for p in _CHITCHAT_PATTERNS) and not has_domain
 
-        preset_prompts = {
-            str(t.get("prompt", "")).strip(): t.get("id")
-            for t in self.catalog.themes
-            if t.get("prompt")
-        }
+        q_stripped = q.strip().rstrip("？?。！!")
+        preset_prompts: dict[str, str] = {}
+        theme_labels: dict[str, str] = {}
+        for t in self.catalog.themes:
+            tid = str(t.get("id") or "")
+            if t.get("prompt") and tid:
+                preset_prompts[str(t["prompt"]).strip().rstrip("？?。！!")] = tid
+            if t.get("label") and tid:
+                theme_labels[str(t["label"]).strip()] = tid
         for kpi in self.catalog.overview_kpis:
-            kp = str(kpi.get("prompt", "")).strip()
+            kp = str(kpi.get("prompt", "")).strip().rstrip("？?。！!")
             if kp and kp not in preset_prompts:
-                preset_prompts[kp] = self._classify_theme(kp)
+                mapped = self._classify_theme(kp)
+                if mapped:
+                    preset_prompts[kp] = mapped
 
-        if is_greeting or (not has_domain and len(q) <= 12):
+        filters = state.get("filters")
+        has_person = bool(filters and (filters.person_name or filters.person_code))
+
+        if is_greeting or (not has_domain and len(q_stripped) <= 12):
             route = "chitchat"
-        elif q.strip() in preset_prompts and preset_prompts[q.strip()]:
+        elif q_stripped in preset_prompts:
+            # 1. Exact match to a preset KPI card or theme chip prompt
             route = "theme"
-            theme_id = str(preset_prompts[q.strip()])
+            theme_id = preset_prompts[q_stripped]
+        elif q_stripped in theme_labels:
+            # Direct call by official theme name (e.g. "指标分布", "在矫概览")
+            route = "theme"
+            theme_id = theme_labels[q_stripped]
+        elif has_person and not _TABLE_LITERAL_RE.search(q):
+            # 2. Explicit person-scoped lookup (disambiguation / not_found protection)
+            route = "theme"
+            theme_id = "plan" if any(k in q for k in ("方案", "帮扶")) else "location"
+        elif self.settings.llm_configured:
+            # When real LLM is configured: strictly narrow theme route to short direct theme/follow-up only
+            classified = self._classify_theme(rewritten)
+            is_short_direct_theme = (
+                classified is not None
+                and len(q_stripped) <= 18
+                and not _TABLE_LITERAL_RE.search(q)
+                and not _OPEN_ANALYSIS_RE.search(q_stripped)
+            )
+            if is_short_direct_theme:
+                route = "theme"
+                theme_id = classified
+            else:
+                route = "text2sql"
         elif (
             _TABLE_LITERAL_RE.search(q)
             or any(h in q_lower for h in _ADHOC_TEXT2SQL_HINTS)
@@ -649,7 +1020,8 @@ class QueryAgent:
             f"【报错信息】\n{state.get('last_error', '')}\n"
             f"{'【修复建议】\n' + hints if hints else ''}\n"
             f"【参考 M-Schema】\n{state.get('m_schema', '')}\n\n"
-            "请严格遵守表名大小写、软删除列名、禁止无 time 条件扫 t_sj_localinfo、仅单条只读 SELECT 的规则，"
+            "请严格遵守表名大小写、软删除列名、禁止无 time 条件扫 t_sj_localinfo、仅单条只读 SELECT 的规则；"
+            "所有 SELECT 输出列必须使用简洁中文业务别名（如 AS 区县、AS 人数），英文枚举码值须用 CASE WHEN 转为中文。\n"
             "按以下 XML 格式返回修复后的 SQL：\n"
             "<reasoning>简要说明修复原因</reasoning>\n<sql>修复后的单条 SELECT SQL</sql>"
         )
@@ -751,29 +1123,38 @@ class QueryAgent:
             )
             return {"card": card, "summary": card.summary}
 
-        # Successful Text-to-SQL execution
-        rows = state.get("rows") or []
+        # Successful Text-to-SQL execution -> 100% Chinese column labels, enum values, charts & summary
+        raw_rows = state.get("rows") or []
         columns = state.get("columns") or []
+        _, localized_rows, col_labels = localize_query_result(columns, raw_rows, catalog=self.catalog)
         blocks: list[dict[str, Any]] = []
 
-        chart_block = recommend_echarts_block(columns, rows, title="动态统计图表")
+        chart_block = recommend_echarts_block(columns, localized_rows, title="动态统计图表", col_labels=col_labels)
         if chart_block:
             blocks.append(chart_block)
 
         blocks.append(
             {
                 "type": "table",
-                "title": f"查询结果明细（共 {len(rows)} 条）",
-                "columns": [{"key": c, "label": c, "align": "left"} for c in columns],
-                "rows": rows[:200],
+                "title": f"查询结果明细（共 {len(localized_rows)} 条）",
+                "columns": [
+                    {
+                        "key": c,
+                        "label": col_labels.get(c, c),
+                        "align": "right"
+                        if isinstance(
+                            next((r.get(c) for r in localized_rows if r.get(c) is not None), None),
+                            (int, float),
+                        )
+                        else "left",
+                    }
+                    for c in columns
+                ],
+                "rows": localized_rows[:200],
             }
         )
 
-        summary = (
-            f"已完成实时只读查询，共返回 {len(rows)} 条统计结果。"
-            if rows
-            else "已完成实时只读查询，当前条件下暂无匹配记录（0 条）。"
-        )
+        summary = build_text2sql_summary(columns, localized_rows, col_labels)
         card = ResultCardPayload(
             title=q[:48],
             scope_note=f"基于社区矫正业务只读数据实时生成统计结果，单次最多展示 {self.settings.sql_max_limit} 条记录。",
@@ -811,7 +1192,9 @@ class QueryAgent:
                 if self.settings.mask_pii
                 else "5. 当前处于测试环境（MASK_PII=false），允许按需展示对象姓名与社区矫正人员编号。\n"
             )
-            + "6. 请先在 <reasoning> 标签内完成自检（确认表名、软删除列、关联键、过滤口径），再在 <sql> 标签内给出最终 SQL。\n\n"
+            + "6. 所有 SELECT 输出列必须使用简洁易懂的中文业务别名（例如 AS 区县、AS 司法所、AS 管理级别、AS 人数、AS 申请次数、AS 月份、AS 结束类型、AS 时长_小时），严禁直接输出英文字段名或 cnt/total_cnt 等英文缩写。\n"
+            + "7. 所有英文枚举码值（如 NORMAL_EXPIRE/TRANSFER/TERMINATE/SUSPEND/APPROVED/CITY_IN 等）必须在 SQL 中用 CASE WHEN 翻译为中文业务名称，严禁在查询结果中暴露英文枚举代码。\n"
+            + "8. 请先在 <reasoning> 标签内完成自检（确认表名、软删除列、关联键、中文别名与过滤口径），再在 <sql> 标签内给出最终 SQL。\n\n"
             f"{m_schema}\n\n"
             f"【参考 Few-Shot 示例】\n{examples_block}\n\n"
             f"【用户问题】\n{question}\n\n"

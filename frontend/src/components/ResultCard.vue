@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { formatNumberDisplay, resolveKpiIcon } from '@/data/fallback'
+import { formatNumberDisplay, localizeDisplayText, resolveKpiIcon } from '@/data/fallback'
 import BarsBlock from './blocks/BarsBlock.vue'
 import DonutBlock from './blocks/DonutBlock.vue'
 import EChartsBlock from './blocks/EChartsBlock.vue'
@@ -45,7 +45,7 @@ function handleIndicatorChange(payload: {
 }
 
 const displayTitle = computed(() => {
-  const base = props.card.title || ''
+  const base = localizeDisplayText(props.card.title || '')
   const nextLabel = activeIndicator.value?.label
   if (!nextLabel) return base
   const sepIdx = base.search(/[：:]/)
@@ -56,7 +56,7 @@ const displayTitle = computed(() => {
 })
 
 const displaySummary = computed(() => {
-  const base = props.card.summary || ''
+  const base = localizeDisplayText(props.card.summary || '')
   const active = activeIndicator.value
   if (!active || !base) return base
   if (active.sample_note && base.includes('当前展示指标「')) {
@@ -138,9 +138,9 @@ function accordionTone(tone?: string): string {
 
   <!-- 复合积木块渲染 -->
   <template v-for="(block, bIdx) in card.blocks || []" :key="`${block.type}-${bIdx}`">
-    <!-- 1. KPI 指标网格 -->
+    <!-- 1. 核心指标网格 -->
     <section v-if="block.type === 'kpi_grid'" class="sq-block">
-      <h4 v-if="block.title">{{ block.title }}</h4>
+      <h4 v-if="block.title">{{ localizeDisplayText(block.title) }}</h4>
       <div class="sq-metrics" :style="kpiGridStyle(block.columns)">
         <div
           v-for="(item, kIdx) in block.items"
@@ -149,7 +149,7 @@ function accordionTone(tone?: string): string {
           :class="item.tone && item.tone !== 'default' ? `tone-${item.tone}` : ''"
         >
           <div class="sq-metric-head">
-            <span class="sq-metric-label">{{ item.label }}</span>
+            <span class="sq-metric-label">{{ localizeDisplayText(item.label) }}</span>
             <i :class="resolveKpiIcon(undefined, item.label, item.icon)" />
           </div>
           <b>{{ formatNumberDisplay(item.value) }}</b>
@@ -180,7 +180,7 @@ function accordionTone(tone?: string): string {
 
     <!-- 7. 手风琴折叠详情卡 -->
     <section v-else-if="block.type === 'accordion'" class="sq-block">
-      <h4 v-if="block.title">{{ block.title }}</h4>
+      <h4 v-if="block.title">{{ localizeDisplayText(block.title) }}</h4>
       <div class="sq-cards">
         <details
           v-for="(item, aIdx) in block.items"
@@ -191,15 +191,19 @@ function accordionTone(tone?: string): string {
           <summary>
             <span class="sq-record-summary-left">
               <i class="ri-arrow-right-s-line sq-record-arrow" />
-              <span>{{ item.header }}</span>
+              <span>{{ localizeDisplayText(item.header) }}</span>
             </span>
             <span v-if="item.badge" class="sq-status" :data-tone="accordionTone(item.badge_tone)">
-              {{ item.badge }}
+              {{ localizeDisplayText(item.badge) }}
             </span>
           </summary>
           <div class="sq-record-body">
             <p v-for="(field, fIdx) in item.fields" :key="`${field.label}-${fIdx}`">
-              <strong>{{ field.label }}：</strong>{{ field.value ?? '--' }}
+              <strong>{{ localizeDisplayText(field.label, '字段') }}：</strong>{{
+                field.value !== null && field.value !== undefined && field.value !== ''
+                  ? localizeDisplayText(field.value)
+                  : '--'
+              }}
             </p>
           </div>
         </details>
