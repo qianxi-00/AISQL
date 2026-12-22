@@ -1,0 +1,81 @@
+# 社区矫正业务术语与同义词映射（供语义检索与口径对齐）
+
+terms:
+  - term: "在矫人数"
+    synonyms: ["在矫", "在管", "在册", "当前在矫", "在矫对象", "社区矫正对象", "社矫人员"]
+    tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo"]
+    rule: "当前在矫口径：t_sj_prisonerinfo.is_del = 0 AND correction_status = '11'。"
+
+  - term: "解矫与减少"
+    synonyms: ["解矫", "解除矫正", "期满", "正常期满", "移出", "终止矫正", "人员减少", "迁出"]
+    tables: ["t_sj_prisonerinfo", "t_sj_status_change_apply"]
+    rule: "已解矫/移出/终止必须查 t_sj_prisonerinfo.is_del = 1，按 end_type（NORMAL_EXPIRE/TRANSFER/TERMINATE）区分，切勿误加 is_del = 0。"
+
+  - term: "执行地变更"
+    synonyms: ["执行地", "变更执行地", "跨省变更", "市内变更", "市外变更", "区内转所", "迁入迁出"]
+    tables: ["t_sj_terminal_superviseplace_change", "t_sj_status_change_apply"]
+    rule: "执行地变更查 t_sj_terminal_superviseplace_change（del = 0），按 change_scope（CITY_IN/PROVINCE_OUT/CITY_OUT/CITY_IN_DISTRICT）统计。"
+
+  - term: "矫正类别"
+    synonyms: ["缓刑", "管制", "假释", "暂予监外执行", "监外执行", "刑种", "类别分布"]
+    tables: ["t_sj_prisonerinfo"]
+    dicts: ["JZLB"]
+    rule: "jzlb 存在编码与中文混存，须 CASE 归一化：('01','1','管制')->'管制'、('02','2','缓刑')->'缓刑'、('03','3','假释')->'假释'、('04','4','暂予监外执行')->'暂予监外执行'。"
+
+  - term: "管理级别"
+    synonyms: ["普通管理", "重点管理", "严格管理", "特殊管理", "分级管理"]
+    tables: ["t_sj_prisonerinfo"]
+    dicts: ["GLLB"]
+    rule: "inmates_type：1=普通管理，2=重点/严格管理（两者同义），3=特殊管理。"
+
+  - term: "罪名分布"
+    synonyms: ["罪名", "犯罪类型", "涉罪", "高频罪名", "案由"]
+    tables: ["t_sj_prisonerinfo", "t_sj_terminal_dict"]
+    dicts: ["ZM_HIGH_FREQ_SAMPLE"]
+    rule: "t_sj_prisonerinfo.charge 为数字编码，须 LEFT JOIN t_sj_terminal_dict d ON d.type = 'ZM' AND d.code = p.charge 转中文。"
+
+  - term: "区县与司法所"
+    synonyms: ["各区", "区局", "区县", "司法所", "区域分布", "区级排名", "天河", "南沙", "白云", "黄埔", "越秀", "花都", "番禺", "海珠", "荔湾", "增城", "从化"]
+    tables: ["t_sfdn_prisonerinfo", "t_sj_prisonerinfo"]
+    rule: "按区县/司法所统计须 LEFT JOIN t_sfdn_prisonerinfo s ON p.id = s.prisonerinfo_id AND s.del = 0 取 s.org_area / s.org_name。"
+
+  - term: "公益活动与集中教育"
+    synonyms: ["公益活动", "社区服务", "集中教育", "教育学习", "学习教育", "现场签到"]
+    tables: ["t_sj_community_task", "t_sj_user_community", "t_sj_learning", "t_sj_sign"]
+    rule: "t_sj_community_task.type：1=社区服务(公益活动)，2=集中教育；关联 t_sj_user_community 统计参与。"
+
+  - term: "谈话走访与汇报"
+    synonyms: ["个别谈话", "谈话教育", "实地走访", "走访", "当面报告", "当面汇报", "思想汇报"]
+    tables: ["t_sj_talk_record", "t_sj_visit_report", "t_sj_face_report", "t_sj_think_record"]
+    rule: "软删除列名各不相同：talk/think 用 id_delete = 0，visit/face 用 isDel = 0；face 关联键为 report_user_id。"
+
+  - term: "心理测评与矫治"
+    synonyms: ["心理测评", "心理健康", "心理咨询", "心理矫治", "心理干预"]
+    tables: ["t_sj_psychological_counseling_report", "t_sj_prisonerinfo_mental", "t_sj_heart_report"]
+    rule: "心理咨询报告表 del = 0；心理矫治表 isDel = 0 且关联键为 report_user_id。"
+
+  - term: "电话报告与外呼"
+    synonyms: ["电话报告", "电话汇报", "外呼", "外呼提醒", "抽查定位", "活体抽查", "随机抽查"]
+    tables: ["t_sj_telephone_report_summary", "t_sj_telephone_report", "t_sj_outbound_personal", "t_sj_random_check_task", "t_sj_random_check_member"]
+    rule: "t_sj_telephone_report_summary 使用 is_del = 0；t_sj_outbound_personal 过滤 type = 0 且不可用 personal_id 直连主档，仅按 dept_code/dept_name 聚合。"
+
+  - term: "请假外出"
+    synonyms: ["请假", "外出", "销假", "跨市请假", "普通外出", "经常性跨市", "审批工单"]
+    tables: ["t_sj_leave_record", "t_sjytj_leave_record", "t_sys_workflow_order"]
+    dicts: ["QJLX"]
+    rule: "请假表软删除列为 MySQL 保留字，必须写 `delete` = 0；duration 为字符串小时数，聚合需 CAST。"
+
+  - term: "定位与预警"
+    synonyms: ["定位", "打卡", "缺卡", "漏卡", "超时", "越界", "定位异常", "定位预警", "基站越界", "越界审批", "提交率"]
+    tables: ["t_sj_localinfo_check", "t_sj_localinfo_real_time", "t_sj_localinfo_task", "t_sj_overstep_approval", "t_sj_localinfo"]
+    rule: "统计缺卡/超时/越界首选汇总表 t_sj_localinfo_check（status = 0）；查询大表 t_sj_localinfo 必须带 time 时间区间与 del = 0。"
+
+  - term: "月度考核达标"
+    synonyms: ["月度考核", "达标率", "学习时长", "服务时长", "考核指标"]
+    tables: ["t_sj_prisonerinfo_detail", "t_sj_prisonerinfo"]
+    rule: "t_sj_prisonerinfo_detail.time 格式为 'yyyy-MM'，提取 json 列指标前须过滤 JSON_VALID(json) = 1。"
+
+  - term: "风险等级与重点关注"
+    synonyms: ["风险等级", "危险性评估", "高风险", "中风险", "低风险", "重点关注", "评估报告"]
+    tables: ["t_sj_prisonerinfo", "correction_person_tag_relation", "t_sj_focus"]
+    rule: "当前库 t_sj_prisonerinfo.risk_level_code（1高/2中/3低）与 correction_person_tag_relation 可提供部分风险分布，完整危险性评估报告表待接入。"

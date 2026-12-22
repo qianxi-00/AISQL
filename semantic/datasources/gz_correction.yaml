@@ -1,0 +1,979 @@
+# gz_correction 一期智能问数核心白名单语义层草案
+# 数据源核验基线：MySQL 8.4.6（lower_case_table_names=0），全程严格只读探查，不含任何凭据或真实 PII
+
+metadata:
+  schema: gz_correction
+  dialect: mysql
+  engine_version: "8.4.6"
+  case_sensitive_table_names: true  # lower_case_table_names = 0，表名必须严格按原始大小写书写
+  whitelist_table_count: 40
+  excluded_rules:
+    - pattern: "^t_sj_log(_detail)?_[0-9]+$"
+      reason: "68 张按月分片操作日志表，非业务问数表"
+    - pattern: "^st_data_"
+      reason: "32 张省厅接口同步/采集表，测试库几乎全空（合计 6 行）"
+    - pattern: "^(?i)qrtz_"
+      reason: "12 张 Quartz 定时调度表（含 4 张大写表名），无注释且非业务表"
+    - pattern: "(_bak_|_copy[0-9]*)$"
+      reason: "10 张手工备份/副本表（如 t_sj_prisonerinfo_bak_20261113、t_sj_prisonerinfo_copy2），极易误召回"
+    - exact_tables:
+        - t_sj_servesentenceuser
+      reason: "高度误导表名：实为消息公告阅读关联表(prisonerinfo_id, news_id, is_read)，非矫正对象主档"
+    - note: "其余 173 张估算 0 行空表（含 t_org、t_area、t_sj_dict、t_sj_warning_info 等）一期不入白名单"
+  pii_columns_policy:
+    mask_or_block_by_default:
+      - real_name
+      - reserve_name
+      - certificate_code
+      - reserve_certificate_code
+      - wx_bind_mobile
+      - reserve_mobile
+      - phone
+      - emergency_contact_phone
+      - face_pic
+      - upload_face_pic
+      - face_url
+      - open_id
+      - gz_open_id
+      - place
+      - gdjzdmx
+      - hjszdmx
+
+business_rules:
+  - id: active_vs_released_prisoner
+    title: "在矫与已解矫/移出/终止的软删除语义（高危）"
+    rule: |
+      t_sj_prisonerinfo 中：
+      - 当前在矫（在管）口径：is_del = 0 AND correction_status = '11'（测试库 87 人）。
+      - 已解矫/期满/移出/终止口径：is_del = 1，按 end_type 区分（NORMAL_EXPIRE=正常期满 36、TRANSFER=移出 16、TERMINATE=终止矫正 2）。
+      严禁在统计“解矫/移出/终止/历史累计”时盲目加 is_del = 0，否则结果归零！
+  - id: soft_delete_variants
+    title: "7 种软删除列名规范（含保留字与拼写错误）"
+    rule: |
+      不同表软删除列名不统一，必须严格按各表配置使用：
+      - is_del = 0: t_sj_prisonerinfo（仅在矫）, t_sj_telephone_report_summary
+      - del = 0: t_sfdn_prisonerinfo, t_sfdn_statistics, t_sj_localinfo, t_sj_localinfo_real_time, t_sj_localinfo_task, t_sj_psychological_counseling_report, t_sj_status_change_apply, t_sj_terminal_superviseplace_change, t_sys_workflow_order, t_sys_workflow_order_progress
+      - deleted = 0: correction_person_tag_relation, t_sj_overstep_approval, t_sj_prisoner_change_record
+      - isDel = 0（驼峰）: t_sj_face_report, t_sj_heart_report, t_sj_telephone_report, t_sj_visit_report
+      - id_delete = 0（库内拼写错误，非 is_delete）: t_sj_talk_record, t_sj_think_record
+      - `delete` = 0（MySQL 保留字，必须反引号转义）: t_sj_leave_record, t_sjytj_leave_record
+  - id: charge_code_join
+    title: "罪名编码映射规范"
+    rule: |
+      t_sj_prisonerinfo.charge 存储的是数字编码（如 '104','100','101'），不是中文罪名；
+      fzlx 与 jtzm 在测试库全为 NULL。查询中文罪名必须 LEFT JOIN t_sj_terminal_dict d ON d.type = 'ZM' AND d.code = p.charge。
+      t_sfdn_prisonerinfo.charge 虽为中文但 93% 为 NULL，仅作辅助参考。
+  - id: jzlb_dirty_normalization
+    title: "矫正类别 jzlb 脏值归一化"
+    rule: |
+      t_sj_prisonerinfo.jzlb 同列混存编码与中文明文（'01'~'04'、'缓刑'、NULL）。
+      聚合时须用 CASE 归一化：('01','1','管制')->'管制', ('02','2','缓刑')->'缓刑', ('03','3','假释')->'假释', ('04','4','暂予监外执行')->'暂予监外执行'。
+  - id: org_name_fallback
+    title: "区县与司法所名称补全口径"
+    rule: |
+      t_sj_prisonerinfo 中 area_code_id 100% 为 NULL、org_id 95% 为 NULL，唯一全量机构字段为 JZJGSZSFS（司法所编码），
+      且本库 t_org/t_sj_org_info 为 0 行空表。按区县/司法所名称统计时，优先 LEFT JOIN t_sfdn_prisonerinfo s ON p.id = s.prisonerinfo_id AND s.del = 0 取 s.org_area / s.org_name（测试库 119/141 命中，未命中记为“未归属区”）。
+  - id: localinfo_large_table_guard
+    title: "定位大表性能护栏"
+    rule: |
+      t_sj_localinfo 为 89.4 万行 / 635 MB 大表（占全库 92.1%）。
+      - 问“缺卡/超时/每日定位达标/越界天数”优先查询汇总表 t_sj_localinfo_check（1.27 万行，已预计算 submit/out_time/out_city）。
+      - 必须查 t_sj_localinfo 明细时，强制带 time 时间范围条件（利用 time 索引）及 del = 0，禁止无条件全表扫描。
+  - id: json_kpi_extraction
+    title: "月度考核 JSON 指标提取规范"
+    rule: |
+      t_sj_prisonerinfo_detail.time 为 'yyyy-MM' 字符串，28 项考核指标存放在 json 列（varchar(2550)）。
+      提取时须先过滤 JSON_VALID(json) = 1，再使用 JSON_UNQUOTE(JSON_EXTRACT(json, '$.<key>')) 并按需 CAST 为 DECIMAL/UNSIGNED。
+  - id: leave_table_and_duration
+    title: "请假双表与时长类型说明"
+    rule: |
+      管理后台请假主表为 t_sj_leave_record（87 行），一体机请假表为 t_sjytj_leave_record（93 行），两表软删除列均为保留字 `delete`；
+      t_sj_leave_record.leave_type 实际取值为 '普通外出'、'经常性跨市'、''（与注释“事假、病假、其它”不符）；duration 存为 varchar(30) 小时字符串，数值聚合需 CAST。
+
+dictionaries:
+  source_table: t_sj_terminal_dict
+  lookup_sql_pattern: "LEFT JOIN t_sj_terminal_dict d ON d.type = '<DICT_TYPE>' AND d.code = <col>"
+  core_types:
+    JZLB:
+      name: "矫正类别"
+      note: "字典表无前导零（1~4），但 t_sj_prisonerinfo.jzlb 存 01~04 及中文'缓刑'"
+      items:
+        "1": "管制"
+        "2": "缓刑"
+        "3": "假释"
+        "4": "暂予监外执行"
+        "99": "其他"
+    GLLB:
+      name: "管理级别"
+      note: "注意码值 2 在主档注释为'重点管理'，在字典表为'严格管理'，两者同义"
+      items:
+        "1": "普通管理"
+        "2": "严格管理（主档称重点管理）"
+        "3": "特殊管理"
+    QJLX:
+      name: "请假类型（省厅编码，对应 t_sj_leave_record.type）"
+      items:
+        "1": "就医"
+        "2": "就学"
+        "3": "参与诉讼"
+        "4": "处理家庭或者工作重要事务等"
+    XB:
+      name: "性别"
+      items:
+        "0": "未知的性别"
+        "1": "男"
+        "2": "女"
+        "9": "未说明的性别"
+    HYZK:
+      name: "婚姻状况"
+      items:
+        "01": "未婚"
+        "02": "已婚"
+        "03": "离异"
+        "04": "丧偶"
+    WHCD:
+      name: "文化程度"
+      items:
+        "01": "文盲"
+        "02": "小学"
+        "03": "初中"
+        "04": "高中"
+        "05": "大专"
+        "06": "本科"
+        "07": "硕士"
+        "08": "博士及以上（包含博士）"
+        "09": "中专和中技"
+        "99": "其他"
+    JYJX:
+      name: "就业就学"
+      items:
+        "01": "就业"
+        "02": "就学"
+        "03": "务农"
+        "04": "无业"
+        "05": "退休"
+    BGFS:
+      name: "报告方式"
+      items:
+        "01": "当面报告"
+        "02": "书面报告"
+        "03": "通讯报告"
+    JYXXFS:
+      name: "教育学习方式"
+      items:
+        "01": "集中教育"
+        "02": "心理辅导"
+        "03": "个别教育"
+    SQJZRYJSFS:
+      name: "接收方式"
+      items:
+        "01": "自行报到"
+        "02": "狱所押送"
+        "03": "司法局接回"
+        "99": "其他"
+    SQJZJDJG:
+      name: "社区矫正决定机关"
+      items:
+        "01": "人民法院"
+        "02": "公安机关"
+        "03": "监狱管理机关"
+    SFWS:
+      name: "是否五涉"
+      items:
+        "00": "无"
+        "01": "涉毒"
+        "02": "涉黑"
+        "03": "涉枪"
+        "04": "涉恐"
+        "05": "涉邪"
+    ZM_HIGH_FREQ_SAMPLE:
+      name: "罪名（type='ZM' 共 492 条，以下为当前在矫测试库高频编码样例）"
+      items:
+        "1": "背叛国家罪"
+        "10": "间谍罪"
+        "13": "放火罪"
+        "23": "破坏交通工具罪"
+        "38": "非法制造、买卖、运输、邮寄、储存枪支、弹药、爆炸物罪"
+        "43": "非法持有、私藏枪支、弹药罪"
+        "100": "变造货币罪"
+        "101": "擅自设立金融机构罪"
+        "102": "伪造、变造、转让金融机构经营许可证、批准文件罪"
+        "103": "高利转贷罪"
+        "104": "骗取贷款、票据承兑、金融票证罪"
+        "105": "非法吸收公众存款罪"
+        "112": "内幕交易、泄露内幕信息罪"
+        "122": "对违法票据承兑、付款、保证罪"
+
+json_schemas:
+  t_sj_prisonerinfo_detail.json:
+    verified_key_count: 28
+    note: "实测 20 条最新样本均含稳定 28 个键（列注释中的 studyRecord 实际不存在）"
+    keys:
+      # 数值计数（INTEGER，14 项）
+      eduTime: { json_type: INTEGER, meaning: "集中教育时长" }
+      examRecord: { json_type: INTEGER, meaning: "考试记录数" }
+      faceReport: { json_type: INTEGER, meaning: "当面报告次数" }
+      focusEdu: { json_type: INTEGER, meaning: "集中教育次数" }
+      healthExam: { json_type: INTEGER, meaning: "心理健康测试次数" }
+      heartHelp: { json_type: INTEGER, meaning: "心理矫治次数" }
+      helpPool: { json_type: INTEGER, meaning: "帮困扶难次数" }
+      individual: { json_type: INTEGER, meaning: "个别谈话教育次数" }
+      locationRecord: { json_type: INTEGER, meaning: "定位记录数" }
+      locationWalk: { json_type: INTEGER, meaning: "实地走访次数" }
+      mindReport: { json_type: INTEGER, meaning: "思想汇报次数" }
+      mobileReport: { json_type: INTEGER, meaning: "电话报告次数" }
+      presentReport: { json_type: INTEGER, meaning: "现场签到次数" }
+      serviceRecord: { json_type: INTEGER, meaning: "社区服务记录数" }
+      # 浮点时长（DOUBLE，5 项）
+      onLineStudy: { json_type: DOUBLE, meaning: "在线学习时长" }
+      remissionLearnTime: { json_type: DOUBLE, meaning: "减免学习时长" }
+      remissionServerTime: { json_type: DOUBLE, meaning: "减免社区服务时长" }
+      serviceTime: { json_type: DOUBLE, meaning: "社区服务时长" }
+      studyTime: { json_type: DOUBLE, meaning: "学习总时长" }
+      # 布尔达标标识（BOOLEAN，9 项）
+      faceReportPass: { json_type: BOOLEAN, meaning: "当面报告次数是否达标" }
+      focusEduPass: { json_type: BOOLEAN, meaning: "集中教育次数是否达标" }
+      individualPass: { json_type: BOOLEAN, meaning: "个别谈话次数是否达标" }
+      locationWalkPass: { json_type: BOOLEAN, meaning: "实地走访次数是否达标" }
+      mindReportPass: { json_type: BOOLEAN, meaning: "思想汇报次数是否达标" }
+      mobileReportPass: { json_type: BOOLEAN, meaning: "电话报告次数是否达标" }
+      serviceTimePass: { json_type: BOOLEAN, meaning: "社区服务时长是否达标" }
+      studyTimePass: { json_type: BOOLEAN, meaning: "学习时长是否达标" }
+      totalPass: { json_type: BOOLEAN, meaning: "当月是否总达标" }
+
+relations:
+  # 主档与画像/统计
+  - { from: "t_sfdn_prisonerinfo.prisonerinfo_id", to: "t_sj_prisonerinfo.id", type: "1:1(部分同步)", note: "实测 119/141 命中，须用 LEFT JOIN 补齐 org_area/org_name" }
+  - { from: "t_sj_prisonerinfo_detail.prisoner_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "correction_person_tag_relation.person_id", to: "t_sj_prisonerinfo.id", type: "N:1", note: "bigint vs int" }
+  - { from: "t_sj_focus.prisoner_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_prisonerinfo.charge", to: "t_sj_terminal_dict.code", type: "N:1", extra_on: "t_sj_terminal_dict.type = 'ZM'" }
+  # 状态变更与执行地变更
+  - { from: "t_sj_status_change_apply.prisoner_id", to: "t_sj_prisonerinfo.id", type: "N:1", note: "bigint vs int" }
+  - { from: "t_sj_status_change_apply.workflow_order_id", to: "t_sys_workflow_order.workflow_order_id", type: "N:1" }
+  - { from: "t_sj_status_change_operation.apply_id", to: "t_sj_status_change_apply.id", type: "N:1" }
+  - { from: "t_sj_status_change_effect.apply_id", to: "t_sj_status_change_apply.id", type: "N:1" }
+  - { from: "t_sj_prisoner_status_event.apply_id", to: "t_sj_status_change_apply.id", type: "N:1" }
+  - { from: "t_sj_prisoner_status_event.prisoner_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_suspension_period.apply_id", to: "t_sj_status_change_apply.id", type: "N:1" }
+  - { from: "t_sj_suspension_period.prisoner_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_prisoner_change_record.prisoner_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_terminal_superviseplace_change.prisonerinfo_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_terminal_superviseplace_change.workflow_order_id", to: "t_sys_workflow_order.workflow_order_id", type: "N:1" }
+  # 日常监管
+  - { from: "t_sj_user_community.task_id", to: "t_sj_community_task.id", type: "N:1" }
+  - { from: "t_sj_user_community.prisonerinfo_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_learning.prisonerInfo_id", to: "t_sj_prisonerinfo.id", type: "N:1", note: "注意驼峰列名 prisonerInfo_id" }
+  - { from: "t_sj_sign.prisonerinfo_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_talk_record.prisoner_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_visit_report.prisoner_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_think_record.prisoner_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_face_report.report_user_id", to: "t_sj_prisonerinfo.id", type: "N:1", note: "实测 122/169 命中" }
+  - { from: "t_sj_telephone_report.report_user_id", to: "t_sj_prisonerinfo.id", type: "N:1", note: "实测 9/21 命中" }
+  - { from: "t_sj_heart_report.report_user_id", to: "t_sj_prisonerinfo.id", type: "N:1", note: "实测 50/59 命中" }
+  - { from: "t_sj_psychological_counseling_report.prisoner_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_prisonerinfo_mental.prisonerinfo_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_telephone_report_summary.prisonerinfo_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_random_check_member.task_id", to: "t_sj_random_check_task.id", type: "N:1", physical_fk: true }
+  - { from: "t_sj_random_check_member.prisoner_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_outbound_personal.dept_code", to: "t_sj_prisonerinfo.JZJGSZSFS", type: "N:N(机构级)", note: "警告：实测 personal_id 与 t_sj_prisonerinfo.id 0/216 匹配，勿按人直连，仅按 dept_code/dept_name 聚合" }
+  # 定位与越界
+  - { from: "t_sj_localinfo_check.prisonerinfo_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_localinfo.prisonerinfo_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_localinfo.leave_record_id", to: "t_sj_leave_record.id", type: "N:1" }
+  - { from: "t_sj_localinfo_real_time.prisonerinfo_id", to: "t_sj_prisonerinfo.id", type: "1:1" }
+  - { from: "t_sj_localinfo_task.prisonerinfo_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sj_overstep_approval.prisoner_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  # 请假与审批
+  - { from: "t_sj_leave_record.prisoner_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sjytj_leave_record.prisoner_id", to: "t_sj_prisonerinfo.id", type: "N:1" }
+  - { from: "t_sys_workflow_order.user_id", to: "t_sj_prisonerinfo.id", type: "N:1", note: "user_id 实为申请人即矫正对象主键" }
+  - { from: "t_sys_workflow_order_progress.workflow_order_id", to: "t_sys_workflow_order.workflow_order_id", type: "N:1" }
+
+tables:
+  # ======================== 域 1：在矫概览与人员画像（6 张） ========================
+  - name: t_sj_prisonerinfo
+    domain: "在矫概览与人员画像"
+    business_name: "矫正对象核心主档表"
+    description: "全系统最核心的矫正对象基础档案表（原表无注释）。包含在管与历史解矫/移出/终止人员。"
+    estimated_rows: 141
+    primary_key: [id]
+    soft_delete:
+      column: is_del
+      active_value: 0
+      caution: "is_del=0 且 correction_status='11' 为当前在矫(87人)；is_del=1 存放期满/移出/终止人员(54人)，查解矫/移出勿加 is_del=0！"
+    time_columns: [start_time, end_time, actual_end_time, birth, create_time, update_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键(矫正对象ID)" }
+      - { name: SQJZRYBH, type: "varchar(64)", comment: "社区矫正人员编号（大写列名，100%非空；弃用 code 列）" }
+      - { name: JZJGSZSFS, type: "varchar(64)", comment: "所属司法所编码（100%非空；org_id/area_code_id 几乎全空）" }
+      - { name: is_del, type: "tinyint(1)", comment: "有效标识：0=在管，1=已解矫/移出/终止", examples: ["0(87)", "1(54)"] }
+      - { name: correction_status, type: "varchar(10)", comment: "矫正状态：11=在管, 1/01=正常期满, 13=移出, 14=终止(原注释缺14)", examples: ["11", "1", "01", "13", "14"] }
+      - { name: end_type, type: "varchar(32)", comment: "周期结束类型", examples: ["NULL(在管87)", "NORMAL_EXPIRE(36)", "TRANSFER(16)", "TERMINATE(2)"] }
+      - { name: inmates_type, type: int, comment: "管理级别：1=普通管理, 2=重点/严格管理, 3=特殊管理", examples: ["1", "2", "3", "NULL"] }
+      - { name: jzlb, type: "varchar(2)", comment: "矫正类别（脏值：混存01~04编码与中文'缓刑'，须归一化）", examples: ["01", "02", "03", "04", "缓刑", "NULL"] }
+      - { name: charge, type: "varchar(256)", comment: "罪名编码（需关联 t_sj_terminal_dict type='ZM' 转中文）", examples: ["104", "100", "101", "102", "1"] }
+      - { name: sex, type: tinyint, comment: "性别：0未知, 1男, 2女, 9未说明" }
+      - { name: age, type: int, comment: "年龄" }
+      - { name: nationality, type: "varchar(32)", comment: "民族" }
+      - { name: xl, type: "varchar(20)", comment: "学历" }
+      - { name: hyzt, type: "varchar(255)", comment: "婚姻状态" }
+      - { name: gj, type: "varchar(2)", comment: "国籍编码" }
+      - { name: sfcn, type: "varchar(2)", comment: "是否成年：0否, 1是" }
+      - { name: is_key, type: "tinyint(1)", comment: "是否重点关注人员：0否, 1是" }
+      - { name: risk_level_code, type: "tinyint(1)", comment: "风险等级：1高, 2中, 3低（仅20/141非空）", examples: ["1(14)", "2(1)", "3(5)", "NULL(121)"] }
+      - { name: start_time, type: datetime, comment: "矫正开始时间" }
+      - { name: end_time, type: datetime, comment: "原定矫正结束时间" }
+      - { name: actual_end_time, type: datetime, comment: "实际终止或移出生效日期" }
+      - { name: create_time, type: datetime, comment: "创建时间(测试数据区间 2026-02 ~ 2026-12)" }
+
+  - name: t_sfdn_prisonerinfo
+    domain: "在矫概览与人员画像"
+    business_name: "司法大脑-矫正对象基础信息宽表"
+    description: "含所属区县(org_area)与司法所名称(org_name)的冗余宽表；与 t_sj_prisonerinfo 按主键重合 119/141 条，适合用于补全机构名称与文化程度/婚姻画像。"
+    estimated_rows: 161
+    primary_key: [prisonerinfo_id]
+    soft_delete: { column: del, active_value: 0 }
+    time_columns: [start_time, end_time, CSRQ, BDSJ, create_time, update_time]
+    core_columns:
+      - { name: prisonerinfo_id, type: int, comment: "主键（对应 t_sj_prisonerinfo.id）" }
+      - { name: correct_no, type: "varchar(64)", comment: "矫正编号" }
+      - { name: org_code, type: "varchar(64)", comment: "所属司法所编码" }
+      - { name: org_name, type: "varchar(64)", comment: "所属司法所名称（161/161非空，23个所）" }
+      - { name: org_area, type: "varchar(64)", comment: "所属区县（112/161非空，6个区：天河/南沙/白云/黄埔/越秀/花都）" }
+      - { name: inmates_type, type: int, comment: "管理级别(1普通,2重点,3特殊)" }
+      - { name: correction_status, type: "varchar(10)", comment: "矫正状态" }
+      - { name: sex, type: "varchar(10)", comment: "性别" }
+      - { name: MZ, type: "varchar(100)", comment: "民族" }
+      - { name: WHCD, type: "varchar(100)", comment: "文化程度" }
+      - { name: HYZK, type: "varchar(100)", comment: "婚姻状况" }
+      - { name: SQJZJDJG, type: "varchar(100)", comment: "社区矫正决定机关" }
+      - { name: XZ, type: "varchar(200)", comment: "刑种" }
+      - { name: del, type: "tinyint(1)", comment: "逻辑删除：0正常" }
+
+  - name: t_sfdn_statistics
+    domain: "在矫概览与人员画像"
+    business_name: "司法大脑-月度统计汇总表"
+    description: "按年/月预聚合的大屏统计表（在册/定位率/接收/解矫/未成年/地区/性别/年龄段分布）。部分计数列为 varchar，分布列为 JSON/Text。"
+    estimated_rows: 14
+    primary_key: [id]
+    soft_delete: { column: del, active_value: 0 }
+    time_columns: [create_time, update_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: year, type: int, comment: "年份" }
+      - { name: month, type: int, comment: "月份" }
+      - { name: current_correct_num, type: int, comment: "在册人数" }
+      - { name: positioning_rate, type: "varchar(20)", comment: "当月定位率" }
+      - { name: receive_num, type: "varchar(20)", comment: "当月接收数(字符串数字)" }
+      - { name: decorrect_num, type: "varchar(20)", comment: "当月解矫数(字符串数字)" }
+      - { name: underage_num, type: "varchar(20)", comment: "未成年数(字符串数字)" }
+      - { name: region_person_info, type: text, comment: "各地区人数分布" }
+      - { name: correct_type_info, type: text, comment: "矫正类型分布" }
+      - { name: manage_type_info, type: text, comment: "管理类型分布" }
+      - { name: del, type: tinyint, comment: "逻辑删除：0正常" }
+
+  - name: t_sj_prisonerinfo_detail
+    domain: "在矫概览与人员画像"
+    business_name: "月度任务达标结果表"
+    description: "每人每月 1 条考核达标汇总（时间跨度 2023-11 ~ 2026-12），28 项明细指标存于 json 列。"
+    estimated_rows: 4320
+    primary_key: [id]
+    soft_delete: null
+    time_columns: [time, update_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: prisoner_id, type: int, comment: "矫正对象主键" }
+      - { name: time, type: "varchar(10)", comment: "统计月份，格式 yyyy-MM", examples: ["2026-12", "2026-11"] }
+      - { name: pass, type: "tinyint(1)", comment: "当月是否总达标：0否, 1是", examples: ["0(4435)", "1(24)"] }
+      - { name: json, type: "varchar(2550)", comment: "28项考核指标JSON（见 json_schemas）" }
+      - { name: update_time, type: datetime, comment: "更新时间" }
+
+  - name: correction_person_tag_relation
+    domain: "在矫概览与人员画像"
+    business_name: "矫正对象标签关联表"
+    description: "存储人员风险等级、在矫综合表现、身体情况等画像标签。"
+    estimated_rows: 9
+    primary_key: [id]
+    soft_delete: { column: deleted, active_value: 0 }
+    time_columns: [create_time, update_time]
+    core_columns:
+      - { name: id, type: bigint, comment: "主键" }
+      - { name: person_id, type: bigint, comment: "矫正对象ID" }
+      - { name: tag_group_name, type: "varchar(100)", comment: "标签组名", examples: ["风险等级", "在矫综合表现", "身体情况", "其他罪名"] }
+      - { name: tag_name, type: "varchar(100)", comment: "标签名", examples: ["高风险级", "中风险级", "矫正消极表现", "身体残疾"] }
+      - { name: deleted, type: tinyint, comment: "逻辑删除：0正常, 1删除" }
+
+  - name: t_sj_focus
+    domain: "在矫概览与人员画像"
+    business_name: "重点关注人员表"
+    description: "日常监管标记为重点关注的矫正对象列表。"
+    estimated_rows: 10
+    primary_key: [id]
+    soft_delete: null
+    time_columns: []
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: prisoner_id, type: int, comment: "矫正对象ID" }
+
+  # ======================== 域 2：收解矫、状态变更与执行地变更（7 张） ========================
+  - name: t_sj_status_change_apply
+    domain: "收解矫与执行地变更"
+    business_name: "矫正状态变更申请表"
+    description: "记录移出(TRANSFER)、中止(SUSPEND)、终止(TERMINATE)等状态变更申请及审批结果（原表无注释）。"
+    estimated_rows: 110
+    primary_key: [id]
+    soft_delete: { column: del, active_value: 0 }
+    time_columns: [apply_start_date, apply_end_date, baseline_date, original_end_date, gmt_create]
+    core_columns:
+      - { name: id, type: bigint, comment: "申请主键" }
+      - { name: workflow_order_id, type: bigint, comment: "关联流程工单ID" }
+      - { name: prisoner_id, type: bigint, comment: "矫正对象ID" }
+      - { name: apply_type, type: "varchar(32)", comment: "变更类型", examples: ["TRANSFER(移出)", "SUSPEND(中止)", "TERMINATE(终止)"] }
+      - { name: approval_status, type: "varchar(32)", comment: "审批状态", examples: ["APPROVED", "WITHDRAWN", "SOCIAL_PENDING", "SOCIAL_REJECTED", "RECEIVE_PENDING", "RECEIVE_REJECTED"] }
+      - { name: apply_org_code, type: "varchar(64)", comment: "申请机构编码" }
+      - { name: apply_org_name, type: "varchar(128)", comment: "申请机构名称" }
+      - { name: receive_office_code, type: "varchar(64)", comment: "接收司法所编码" }
+      - { name: receive_office_name, type: "varchar(128)", comment: "接收司法所名称" }
+      - { name: change_scope, type: "varchar(32)", comment: "变更范围" }
+      - { name: reason_desc, type: "varchar(500)", comment: "变更原因描述" }
+      - { name: del, type: tinyint, comment: "逻辑删除：0未删除, 1已删除" }
+
+  - name: t_sj_status_change_operation
+    domain: "收解矫与执行地变更"
+    business_name: "状态变更审批操作记录表"
+    description: "记录状态变更申请每步状态流转与操作人信息（原表无注释）。"
+    estimated_rows: 226
+    primary_key: [id]
+    soft_delete: null
+    time_columns: []
+    core_columns:
+      - { name: id, type: bigint, comment: "主键" }
+      - { name: apply_id, type: bigint, comment: "状态变更申请ID" }
+      - { name: prisoner_id, type: bigint, comment: "矫正对象ID" }
+      - { name: business_type, type: "varchar(32)", comment: "业务类型" }
+      - { name: operation_type, type: "varchar(32)", comment: "操作类型" }
+      - { name: from_apply_status, type: "varchar(32)", comment: "原申请状态" }
+      - { name: to_apply_status, type: "varchar(32)", comment: "变更后状态" }
+
+  - name: t_sj_status_change_effect
+    domain: "收解矫与执行地变更"
+    business_name: "状态变更生效执行表"
+    description: "记录状态变更的生效日期与生效执行状态（原表无注释）。"
+    estimated_rows: 56
+    primary_key: [id]
+    soft_delete: null
+    time_columns: [effective_date, next_retry_time]
+    core_columns:
+      - { name: id, type: bigint, comment: "主键" }
+      - { name: apply_id, type: bigint, comment: "申请ID" }
+      - { name: prisoner_id, type: bigint, comment: "矫正对象ID" }
+      - { name: effect_type, type: "varchar(32)", comment: "生效类型" }
+      - { name: effective_date, type: date, comment: "生效日期" }
+      - { name: effect_status, type: "varchar(32)", comment: "生效状态" }
+
+  - name: t_sj_prisoner_status_event
+    domain: "收解矫与执行地变更"
+    business_name: "矫正对象状态变更事件表"
+    description: "记录矫正对象状态及所属机构变更前后的事件流水（原表无注释）。"
+    estimated_rows: 74
+    primary_key: [id]
+    soft_delete: null
+    time_columns: [biz_effective_date, action_time]
+    core_columns:
+      - { name: id, type: bigint, comment: "主键" }
+      - { name: prisoner_id, type: bigint, comment: "矫正对象ID" }
+      - { name: apply_id, type: bigint, comment: "关联申请ID" }
+      - { name: event_type, type: "varchar(32)", comment: "事件类型" }
+      - { name: pre_status, type: int, comment: "变更前状态" }
+      - { name: post_status, type: int, comment: "变更后状态" }
+      - { name: pre_org_code, type: "varchar(64)", comment: "变更前机构编码" }
+      - { name: post_org_code, type: "varchar(64)", comment: "变更后机构编码" }
+      - { name: biz_effective_date, type: date, comment: "业务生效日期" }
+      - { name: action_time, type: datetime, comment: "动作发生时间" }
+
+  - name: t_sj_prisoner_change_record
+    domain: "收解矫与执行地变更"
+    business_name: "矫正对象业务变更记录表"
+    description: "记录矫正对象业务属性变更历史。"
+    estimated_rows: 40
+    primary_key: [id]
+    soft_delete: { column: deleted, active_value: 0 }
+    time_columns: [create_time, update_time]
+    core_columns:
+      - { name: id, type: bigint, comment: "主键" }
+      - { name: prisoner_id, type: bigint, comment: "矫正对象ID" }
+      - { name: biz_type, type: "varchar(64)", comment: "业务变更类型" }
+      - { name: deleted, type: tinyint, comment: "逻辑删除：0正常" }
+      - { name: create_time, type: datetime, comment: "创建时间" }
+
+  - name: t_sj_suspension_period
+    domain: "收解矫与执行地变更"
+    business_name: "矫正中止期记录表"
+    description: "记录矫正对象中止执行的起止时间、状态与恢复信息（原表无注释）。"
+    estimated_rows: 20
+    primary_key: [id]
+    soft_delete: null
+    time_columns: [period_start_date, period_end_date, actual_suspend_time, actual_resume_time]
+    core_columns:
+      - { name: id, type: bigint, comment: "主键" }
+      - { name: apply_id, type: bigint, comment: "关联申请ID" }
+      - { name: prisoner_id, type: bigint, comment: "矫正对象ID" }
+      - { name: period_start_date, type: date, comment: "中止开始日期" }
+      - { name: period_end_date, type: date, comment: "中止结束日期" }
+      - { name: period_status, type: "varchar(32)", comment: "中止期状态" }
+      - { name: resume_type, type: "varchar(32)", comment: "恢复类型" }
+
+  - name: t_sj_terminal_superviseplace_change
+    domain: "收解矫与执行地变更"
+    business_name: "执行地变更申请表"
+    description: "记录矫正对象跨省/跨市/市内/区内执行地变更申请与接收单位信息（原表无注释）。"
+    estimated_rows: 82
+    primary_key: [id]
+    soft_delete: { column: del, active_value: 0 }
+    time_columns: [create_time, update_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: prisonerinfo_id, type: int, comment: "矫正对象主键" }
+      - { name: trans_province, type: tinyint, comment: "是否跨省：1是, 0否", examples: ["0(56)", "1(24)"] }
+      - { name: change_scope, type: "varchar(32)", comment: "变更范围", examples: ["CITY_IN(29)", "PROVINCE_OUT(24)", "CITY_OUT(18)", "CITY_IN_DISTRICT(8)"] }
+      - { name: receive_unit_code, type: "varchar(64)", comment: "接收单位编码" }
+      - { name: receive_unit_name, type: "varchar(128)", comment: "接收单位名称" }
+      - { name: status, type: tinyint, comment: "是否推送省厅：0未推送, 1已推送" }
+      - { name: workflow_order_id, type: bigint, comment: "关联流程工单ID" }
+      - { name: del, type: tinyint, comment: "是否删除：0否, 1是" }
+      - { name: create_time, type: datetime, comment: "申请时间" }
+
+  # ======================== 域 3：日常监管核心 6 项（16 张） ========================
+  - name: t_sj_community_task
+    domain: "日常监管"
+    business_name: "公益活动与集中教育任务表"
+    description: "发布社区服务(公益活动)与集中教育活动的主表。"
+    estimated_rows: 189
+    primary_key: [id]
+    soft_delete: null
+    time_columns: [task_time, task_end_time, create_time, updated_at]
+    core_columns:
+      - { name: id, type: int, comment: "任务主键" }
+      - { name: type, type: tinyint, comment: "任务类型：1=社区服务(公益活动), 2=集中教育", examples: ["1(130)", "2(59)"] }
+      - { name: task_time, type: datetime, comment: "活动开始时间" }
+      - { name: task_end_time, type: datetime, comment: "活动结束时间" }
+      - { name: pre_time, type: double, comment: "预计/折算时长" }
+      - { name: create_time, type: datetime, comment: "创建时间" }
+
+  - name: t_sj_user_community
+    domain: "日常监管"
+    business_name: "矫正对象参与公益/集中教育关联表"
+    description: "记录矫正对象被指派或领取社区服务/集中教育任务的状态（无主键表）。"
+    estimated_rows: 1072
+    primary_key: []
+    soft_delete: null
+    time_columns: [update_time]
+    core_columns:
+      - { name: task_id, type: int, comment: "关联 t_sj_community_task.id" }
+      - { name: prisonerinfo_id, type: int, comment: "矫正对象主键" }
+      - { name: is_get, type: int, comment: "参与状态：0默认未确认, 1已确认(必参加), 2已领取(公益活动)" }
+      - { name: update_time, type: datetime, comment: "领取/确认时间" }
+
+  - name: t_sj_learning
+    domain: "日常监管"
+    business_name: "学习教育记录表"
+    description: "记录矫正对象参与学习教育的时长与审核状态。"
+    estimated_rows: 159
+    primary_key: [id]
+    soft_delete: { column: data_status, active_value: 0, caution: "请核对 status 与 data_status 业务含义" }
+    time_columns: [learn_time, learn_end_time, update_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: prisonerInfo_id, type: int, comment: "矫正对象ID（注意大写 I 驼峰！）" }
+      - { name: learn_time, type: datetime, comment: "学习开始时间" }
+      - { name: learn_end_time, type: datetime, comment: "学习结束时间" }
+      - { name: type, type: int, comment: "学习类型" }
+      - { name: status, type: int, comment: "学习/审核状态" }
+
+  - name: t_sj_sign
+    domain: "日常监管"
+    business_name: "现场签到记录表"
+    description: "记录集中教育、社区服务等现场签到与签退信息（联合主键 id, type）。"
+    estimated_rows: 155
+    primary_key: [id, type]
+    soft_delete: null
+    time_columns: [create_time, end_time, sign_out_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: type, type: tinyint, comment: "签到业务类型" }
+      - { name: prisonerinfo_id, type: int, comment: "矫正对象主键" }
+      - { name: status, type: tinyint, comment: "签到状态" }
+      - { name: create_time, type: datetime, comment: "签到时间" }
+      - { name: sign_out_time, type: datetime, comment: "签退时间" }
+
+  - name: t_sj_talk_record
+    domain: "日常监管"
+    business_name: "个别谈话教育记录表"
+    description: "社区矫正对象个别谈话教育记录。注意软删除列拼写为 id_delete。"
+    estimated_rows: 96
+    primary_key: [id]
+    soft_delete: { column: id_delete, active_value: 0, caution: "库内拼写为 id_delete（非 is_delete）" }
+    time_columns: [talk_time, record_time, record_start_time, record_end_time, create_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: prisoner_id, type: int, comment: "矫正对象ID" }
+      - { name: talk_time, type: datetime, comment: "谈话时间" }
+      - { name: record_time, type: datetime, comment: "记录时间" }
+      - { name: id_delete, type: tinyint, comment: "是否删除：0否, 1是" }
+
+  - name: t_sj_visit_report
+    domain: "日常监管"
+    business_name: "实地走访记录表"
+    description: "司法所工作人员对矫正对象的实地走访记录。注意软删除列为驼峰 isDel。"
+    estimated_rows: 165
+    primary_key: [id]
+    soft_delete: { column: isDel, active_value: 0, caution: "驼峰列名 isDel" }
+    time_columns: [report_startTime, report_endTime, record_time, create_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: prisoner_id, type: int, comment: "矫正对象ID" }
+      - { name: record_time, type: datetime, comment: "走访记录时间" }
+      - { name: isDel, type: int, comment: "逻辑删除：0正常, 1删除" }
+
+  - name: t_sj_face_report
+    domain: "日常监管"
+    business_name: "当面报告记录表"
+    description: "矫正对象当面报告记录。注意关联键为 report_user_id、软删除列为 isDel。"
+    estimated_rows: 169
+    primary_key: [id]
+    soft_delete: { column: isDel, active_value: 0 }
+    time_columns: [report_start_time, report_end_time, record_time, create_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: report_user_id, type: int, comment: "报告人ID（对应 t_sj_prisonerinfo.id）" }
+      - { name: record_time, type: datetime, comment: "报告记录时间" }
+      - { name: isDel, type: smallint, comment: "逻辑删除：0正常, 1删除" }
+
+  - name: t_sj_think_record
+    domain: "日常监管"
+    business_name: "思想汇报记录表"
+    description: "矫正对象思想汇报提交记录。注意软删除列拼写为 id_delete。"
+    estimated_rows: 57
+    primary_key: [id]
+    soft_delete: { column: id_delete, active_value: 0, caution: "库内拼写为 id_delete" }
+    time_columns: [record_time, report_start_time, create_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: prisoner_id, type: int, comment: "矫正对象ID" }
+      - { name: record_time, type: datetime, comment: "汇报时间" }
+      - { name: id_delete, type: tinyint, comment: "是否删除：0否, 1是" }
+
+  - name: t_sj_psychological_counseling_report
+    domain: "日常监管"
+    business_name: "心理咨询上传报告表"
+    description: "矫正对象心理测评与咨询上传报告记录（活跃心理数据主表）。"
+    estimated_rows: 5073
+    primary_key: [id]
+    soft_delete: { column: del, active_value: 0 }
+    time_columns: [create_time, update_time, update_status_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: prisoner_id, type: int, comment: "矫正对象ID" }
+      - { name: report_type, type: tinyint, comment: "报告类型" }
+      - { name: evaluation_type, type: tinyint, comment: "评测类型" }
+      - { name: intervention_status, type: tinyint, comment: "心理干预状态" }
+      - { name: del, type: tinyint, comment: "逻辑删除：0正常" }
+      - { name: create_time, type: datetime, comment: "上传时间" }
+
+  - name: t_sj_prisonerinfo_mental
+    domain: "日常监管"
+    business_name: "心理健康评测设置表"
+    description: "矫正对象心理健康评测要求次数与完成状态设置。"
+    estimated_rows: 682
+    primary_key: [id]
+    soft_delete: null
+    time_columns: []
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: prisonerinfo_id, type: int, comment: "矫正对象主键" }
+      - { name: require_times, type: int, comment: "要求评测次数" }
+      - { name: status, type: tinyint, comment: "评测状态" }
+
+  - name: t_sj_heart_report
+    domain: "日常监管"
+    business_name: "心理矫治记录表"
+    description: "心理矫治个案记录。关联键为 report_user_id，软删除列为 isDel。"
+    estimated_rows: 59
+    primary_key: [id]
+    soft_delete: { column: isDel, active_value: 0 }
+    time_columns: [record_time, create_time, update_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: report_user_id, type: int, comment: "矫正对象ID（对应 t_sj_prisonerinfo.id）" }
+      - { name: record_time, type: datetime, comment: "矫治时间" }
+      - { name: isDel, type: tinyint, comment: "逻辑删除：0正常" }
+
+  - name: t_sj_telephone_report_summary
+    domain: "日常监管"
+    business_name: "电话报告周期汇总表"
+    description: "按矫正对象与统计周期记录应电话报告次数(total)与已拨打次数(call_number)（原表无注释，实测 17,184 条有效记录）。"
+    estimated_rows: 15015
+    primary_key: [id]
+    soft_delete: { column: is_del, active_value: 0 }
+    time_columns: [start_time, end_time, create_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: prisonerinfo_id, type: int, comment: "矫正对象主键" }
+      - { name: start_time, type: date, comment: "周期开始日期" }
+      - { name: end_time, type: date, comment: "周期结束日期" }
+      - { name: total, type: int, comment: "需电话报告总次数" }
+      - { name: call_number, type: int, comment: "已拨打次数" }
+      - { name: is_del, type: tinyint, comment: "是否删除：0否, 1是" }
+
+  - name: t_sj_telephone_report
+    domain: "日常监管"
+    business_name: "电话报告明细记录表"
+    description: "电话报告单次记录。关联键为 report_user_id，软删除列为 isDel。"
+    estimated_rows: 21
+    primary_key: [id]
+    soft_delete: { column: isDel, active_value: 0 }
+    time_columns: [report_start_time, report_end_time, record_time, create_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: report_user_id, type: int, comment: "矫正对象ID（对应 t_sj_prisonerinfo.id）" }
+      - { name: record_time, type: datetime, comment: "电话报告记录时间" }
+      - { name: isDel, type: smallint, comment: "逻辑删除：0正常" }
+
+  - name: t_sj_outbound_personal
+    domain: "日常监管"
+    business_name: "外呼提醒记录表"
+    description: "呼叫中心外呼提醒及定位回执记录（原表无注释）。type=0 为矫正对象(216条)、type=1 为工作人员(185条)。"
+    estimated_rows: 401
+    primary_key: [id]
+    soft_delete: null
+    time_columns: [outbound_date, outbound_time, outbound_end_time, local_info_time]
+    core_columns:
+      - { name: id, type: bigint, comment: "主键" }
+      - { name: type, type: tinyint, comment: "外呼对象类型：0=矫正对象, 1=工作人员", examples: ["0(216)", "1(185)"] }
+      - { name: status, type: tinyint, comment: "呼叫状态码", examples: ["0", "14", "24", "99", "12", "10"] }
+      - { name: dept_code, type: "varchar(64)", comment: "司法所编码(JZJGSZSFS)" }
+      - { name: dept_name, type: "varchar(128)", comment: "司法所名称" }
+      - { name: outbound_date, type: date, comment: "外呼日期" }
+      - { name: local_info_id, type: int, comment: "回执定位ID(非空表示已补交定位)" }
+
+  - name: t_sj_random_check_task
+    domain: "日常监管"
+    business_name: "活体随机抽查定位任务表"
+    description: "活体随机抽查定位任务主表。"
+    estimated_rows: 15
+    primary_key: [id]
+    soft_delete: null
+    time_columns: [start_time, end_time, create_time, update_time]
+    core_columns:
+      - { name: id, type: bigint, comment: "任务主键" }
+      - { name: task_type, type: tinyint, comment: "抽查任务类型" }
+      - { name: start_time, type: datetime, comment: "抽查开始时间" }
+      - { name: end_time, type: datetime, comment: "抽查截止时间" }
+
+  - name: t_sj_random_check_member
+    domain: "日常监管"
+    business_name: "活体随机抽查名单与打卡结果表"
+    description: "记录被抽查矫正对象的风险等级快照与打卡结果（未提交/有效/超时/越界）。"
+    estimated_rows: 73
+    primary_key: [id]
+    soft_delete: null
+    time_columns: [start_time, end_time, submit_time, create_time]
+    core_columns:
+      - { name: id, type: bigint, comment: "主键" }
+      - { name: task_id, type: bigint, comment: "关联 t_sj_random_check_task.id（物理外键）" }
+      - { name: prisoner_id, type: bigint, comment: "矫正对象ID" }
+      - { name: risk_level_code, type: tinyint, comment: "风险等级快照：1高, 2中, 3低, 4未评估", examples: ["4(71)", "1(2)"] }
+      - { name: location_status, type: tinyint, comment: "定位结果：0未提交, 1有效, 2超时, 3越界", examples: ["0(71)", "1(2)"] }
+      - { name: submit_status, type: tinyint, comment: "提交状态" }
+      - { name: liveness_status, type: tinyint, comment: "活体检测状态" }
+
+  # ======================== 域 4：定位监控与越界审批（5 张） ========================
+  - name: t_sj_localinfo_check
+    domain: "定位与预警"
+    business_name: "每日定位打卡/缺卡/超时/越界汇总表（首选）"
+    description: "按人按天预汇总 3 个定位时段的提交(缺卡)、超时与越界情况，统计定位异常首选此表而非扫描 89 万行明细表。"
+    estimated_rows: 12656
+    primary_key: [localinfo_check_id]
+    soft_delete: null
+    time_columns: [time, update_time]
+    core_columns:
+      - { name: localinfo_check_id, type: int, comment: "主键" }
+      - { name: prisonerinfo_id, type: int, comment: "矫正对象主键" }
+      - { name: JZJGSZSFS, type: "varchar(64)", comment: "所属司法所编码" }
+      - { name: time, type: date, comment: "统计日期(yyyy-MM-dd，区间 2026-03 ~ 2026-12)" }
+      - { name: submit, type: "tinyint(1)", comment: "当天3次定位是否全部达标：1达标, 0存在缺卡", examples: ["0(12965)", "1(2)"] }
+      - { name: out_time, type: "tinyint(1)", comment: "当天是否存在超时：1是, 0否", examples: ["0", "1"] }
+      - { name: out_city, type: "tinyint(1)", comment: "当天是否存在越界：1是, 0否", examples: ["0", "1"] }
+      - { name: status, type: tinyint, comment: "矫正状态：0在矫, 1已解矫", examples: ["0(12882)", "1(85)"] }
+      - { name: index_0_submit, type: tinyint, comment: "时段1是否提交" }
+      - { name: index_1_submit, type: tinyint, comment: "时段2是否提交" }
+      - { name: index_2_submit, type: tinyint, comment: "时段3是否提交" }
+
+  - name: t_sj_localinfo
+    domain: "定位与预警"
+    business_name: "定位打卡明细主表（89.4万行大表）"
+    description: "全库最大表（635 MB）。强制带 time 时间区间条件与 del=0 查询，禁止无条件扫描。"
+    estimated_rows: 894350
+    primary_key: [id]
+    soft_delete: { column: del, active_value: 0 }
+    time_columns: [time, pre_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: prisonerinfo_id, type: int, comment: "矫正对象主键(已建索引)" }
+      - { name: time, type: datetime, comment: "定位时间(已建索引，必须作为过滤条件)" }
+      - { name: effective, type: "tinyint(1)", comment: "是否有效定位：1有效, 0无效" }
+      - { name: status, type: tinyint, comment: "审核状态：0正常, 1上报审核, 2审核通过, 3审核不通过" }
+      - { name: is_out_city, type: "tinyint(1)", comment: "是否市越界：1是, 0否" }
+      - { name: is_out_area, type: "tinyint(1)", comment: "是否区越界：1是, 0否" }
+      - { name: ip_equal_gps, type: "tinyint(1)", comment: "GPS与IP城市是否匹配：1匹配, 0不匹配" }
+      - { name: data_type, type: tinyint, comment: "来源：0小程序自主, 1定位审核, 2手动录入, 3集中教育签到" }
+      - { name: appeal_status, type: int, comment: "申诉状态：0待提交,1审核中,2通过,3失败,4取消,5超时" }
+      - { name: del, type: "tinyint(1)", comment: "是否删除：0否, 1是" }
+
+  - name: t_sj_localinfo_real_time
+    domain: "定位与预警"
+    business_name: "矫正对象实时最新定位表"
+    description: "每人最新一条实时定位快照（86 条，几乎与 87 名在矫人员一一对应）。"
+    estimated_rows: 86
+    primary_key: [id]
+    soft_delete: { column: del, active_value: 0 }
+    time_columns: [time, pre_time, create_time, update_time]
+    core_columns:
+      - { name: id, type: bigint, comment: "主键" }
+      - { name: prisonerinfo_id, type: int, comment: "矫正对象主键" }
+      - { name: time, type: datetime, comment: "最新定位时间" }
+      - { name: del, type: tinyint, comment: "逻辑删除：0正常" }
+
+  - name: t_sj_localinfo_task
+    domain: "定位与预警"
+    business_name: "基站越界待办任务表"
+    description: "基站/IP 判定越界后生成的佐证待办任务（测试库 96 条均为待佐证 status=0）。"
+    estimated_rows: 96
+    primary_key: [localinfo_task_id]
+    soft_delete: { column: del, active_value: 0 }
+    time_columns: [submit_time, create_time, update_time]
+    core_columns:
+      - { name: localinfo_task_id, type: int, comment: "主键" }
+      - { name: prisonerinfo_id, type: int, comment: "矫正对象主键" }
+      - { name: status, type: tinyint, comment: "任务状态：0待佐证, 1完成确认, 2已失效", examples: ["0(96)"] }
+      - { name: create_time, type: datetime, comment: "任务生成时间" }
+      - { name: del, type: tinyint, comment: "是否删除：0否" }
+
+  - name: t_sj_overstep_approval
+    domain: "定位与预警"
+    business_name: "越界申诉审批表"
+    description: "记录矫正对象越界申诉与审批状态。注意主键为大写 ID，软删除列为 deleted。"
+    estimated_rows: 30
+    primary_key: [ID]
+    soft_delete: { column: deleted, active_value: 0 }
+    time_columns: [overstep_time, application_time, review_time, over_time, create_time]
+    core_columns:
+      - { name: ID, type: bigint, comment: "主键(大写ID)" }
+      - { name: prisoner_id, type: bigint, comment: "矫正对象ID" }
+      - { name: overstep_time, type: datetime, comment: "越界时间" }
+      - { name: status, type: tinyint, comment: "打卡状态：0越界, 1有效", examples: ["0(30)"] }
+      - { name: appeal_status, type: tinyint, comment: "申诉状态：0待提交,1审核中,2通过,3失败,4取消,5已超时", examples: ["5(30)"] }
+      - { name: effective, type: tinyint, comment: "是否超时打卡：0超时, 1正常", examples: ["1(27)", "0(3)"] }
+      - { name: deleted, type: bigint, comment: "是否删除：0启用, 1删除" }
+
+  # ======================== 域 5：请假外出与审批工单（4 张） ========================
+  - name: t_sj_leave_record
+    domain: "请假与审批"
+    business_name: "请假外出记录主表"
+    description: "管理后台及同步的请假外出记录。注意软删除列为 MySQL 保留字 `delete`，必须反引号转义！"
+    estimated_rows: 87
+    primary_key: [id]
+    soft_delete: { column: "`delete`", active_value: 0, caution: "必须使用反引号 `delete` = 0" }
+    time_columns: [start_time, end_time, go_back_time, record_time, create_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: prisoner_id, type: int, comment: "矫正对象ID" }
+      - { name: leave_type, type: "varchar(20)", comment: "外出类别（实测取值：'普通外出','经常性跨市',''）", examples: ["普通外出(38)", "经常性跨市(34)", "''(15)"] }
+      - { name: type, type: "varchar(1)", comment: "省厅请假事由码（字典 QJLX：1就医,2就学,3诉讼,4家事/工作）" }
+      - { name: leave_status, type: "tinyint(1)", comment: "请假状态：0未知, 1请假中, 2已销假", examples: ["2(75)", "1(12)"] }
+      - { name: status, type: "tinyint(1)", comment: "记录状态：0正常, 1撤销" }
+      - { name: duration, type: "varchar(30)", comment: "请假时长(小时，存为字符串需CAST)" }
+      - { name: org_code, type: "varchar(50)", comment: "管理机构编码(冗余)" }
+      - { name: org_name, type: "varchar(50)", comment: "管理机构名称(冗余)" }
+      - { name: start_time, type: datetime, comment: "请假开始时间" }
+      - { name: end_time, type: datetime, comment: "请假结束时间" }
+      - { name: "`delete`", type: "tinyint(1)", comment: "是否删除：0否, 1是（保留字须加反引号）" }
+
+  - name: t_sjytj_leave_record
+    domain: "请假与审批"
+    business_name: "请假外出记录表（自助一体机）"
+    description: "自助矫正终端一体机提交的请假记录，字段与 t_sj_leave_record 高度一致，额外多 audit_status。"
+    estimated_rows: 93
+    primary_key: [id]
+    soft_delete: { column: "`delete`", active_value: 0, caution: "必须使用反引号 `delete` = 0" }
+    time_columns: [start_time, end_time, go_back_time, record_time, create_time]
+    core_columns:
+      - { name: id, type: int, comment: "主键" }
+      - { name: prisoner_id, type: int, comment: "矫正对象ID" }
+      - { name: leave_type, type: "varchar(20)", comment: "外出类型" }
+      - { name: leave_status, type: "tinyint(1)", comment: "请假状态：1请假中, 2销假" }
+      - { name: audit_status, type: tinyint, comment: "审核状态" }
+      - { name: "`delete`", type: "tinyint(1)", comment: "是否删除：0否, 1是" }
+
+  - name: t_sys_workflow_order
+    domain: "请假与审批"
+    business_name: "通用审批流程工单表"
+    description: "统一承载请假外出、定位减免、帮困扶助及状态/执行地变更的审批工单。"
+    estimated_rows: 285
+    primary_key: [workflow_order_id]
+    soft_delete: { column: del, active_value: 0 }
+    time_columns: [start_time, end_time, create_time, update_time]
+    core_columns:
+      - { name: workflow_order_id, type: bigint, comment: "工单主键" }
+      - { name: user_id, type: bigint, comment: "申请人ID（即矫正对象主键）" }
+      - { name: order_type, type: tinyint, comment: "审批类型：1外出请假, 2定位减免, 3帮困扶助（实测另含7/8/9对应变更类工单）", examples: ["1", "2", "7", "8", "9"] }
+      - { name: status, type: "char(20)", comment: "工单状态", examples: ["FINISH", "APPROVE"] }
+      - { name: source, type: tinyint, comment: "来源：0一体机, 1PC后台, 2穗矫易, 3穗智矫" }
+      - { name: del, type: "tinyint(1)", comment: "逻辑删除：0正常" }
+      - { name: create_time, type: datetime, comment: "申请时间" }
+
+  - name: t_sys_workflow_order_progress
+    domain: "请假与审批"
+    business_name: "审批流程步骤记录表"
+    description: "记录工单每个审批节点的流转时间与处理人。"
+    estimated_rows: 617
+    primary_key: [workflow_order_progress_id]
+    soft_delete: { column: del, active_value: 0 }
+    time_columns: [create_time, update_time]
+    core_columns:
+      - { name: workflow_order_progress_id, type: bigint, comment: "步骤主键" }
+      - { name: workflow_order_id, type: bigint, comment: "关联工单ID" }
+      - { name: user_id, type: bigint, comment: "审批处理人ID" }
+      - { name: del, type: "tinyint(1)", comment: "逻辑删除：0正常" }
+      - { name: create_time, type: datetime, comment: "步骤时间" }
+
+  # ======================== 域 6：基础字典与行政区划（2 张） ========================
+  - name: t_sj_terminal_dict
+    domain: "字典与区划"
+    business_name: "业务标准字典表"
+    description: "全库唯一有数据的字典表（原表无注释），涵盖 35 类标准码值（含 492 条 ZM/JTZM 罪名、JZLB、GLLB、QJLX、WHCD、HYZK、MZ 等）。"
+    estimated_rows: 1316
+    primary_key: [code, type]
+    soft_delete: null
+    time_columns: []
+    core_columns:
+      - { name: type, type: "varchar(32)", comment: "字典类型编码", examples: ["ZM", "JTZM", "JZLB", "GLLB", "QJLX", "WHCD", "HYZK", "MZ"] }
+      - { name: code, type: "varchar(32)", comment: "字典项编码" }
+      - { name: name, type: "varchar(255)", comment: "字典项中文名称" }
+      - { name: parent_id, type: "varchar(32)", comment: "父级ID" }
+
+  - name: t_sj_terminal_area_code
+    domain: "字典与区划"
+    business_name: "全国行政区划代码表"
+    description: "省/市/区县/乡镇街道四级行政区划表（原表无注释），用于地址编码转中文名称。"
+    estimated_rows: 43335
+    primary_key: [id, area_level]
+    soft_delete: null
+    time_columns: []
+    core_columns:
+      - { name: id, type: "varchar(32)", comment: "行政区域ID" }
+      - { name: code, type: "varchar(32)", comment: "行政区划编码" }
+      - { name: name, type: "varchar(100)", comment: "行政区域名称" }
+      - { name: area_level, type: "varchar(20)", comment: "层级（广东等省：1省, 2市, 3区县, 4街道）" }
+      - { name: parent_id, type: "varchar(32)", comment: "上级区域ID" }

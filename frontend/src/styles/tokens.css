@@ -1,0 +1,126 @@
+:root {
+  --sq-blue: #245ce6;
+  --sq-blue-strong: #285fea;
+  --sq-blue-kicker: #2553c9;
+  --sq-blue-metric: #2456ce;
+  --sq-blue-icon: #3163e7;
+  --sq-blue-active: #204ccb;
+  --sq-blue-hover: #2355d9;
+  --sq-focus: #417bff;
+  --sq-brand-grad: linear-gradient(135deg, #1764ff, #5e5df6);
+  --sq-main-grad: linear-gradient(#f6f9ff, #ffffff 215px);
+  --sq-bar-grad: linear-gradient(90deg, #7c9fff, #335ee9);
+
+  --sq-bg: #ffffff;
+  --sq-sidebar-bg: #f7f9fe;
+  --sq-chart-bg: #f6f9ff;
+  --sq-th-bg: #f1f5ff;
+  --sq-soft-blue: #eaf1ff;
+  --sq-hover-blue: #eaf0ff;
+  --sq-pill-hover-bg: #eff4ff;
+  --sq-checked-bg: #f2f6ff;
+  --sq-track-bg: #e3ecff;
+  --sq-disabled-bg: #e4eaf4;
+
+  --sq-line: #e3eaf7;
+  --sq-line-card: #e0e8f7;
+  --sq-line-kpi: #dce7fa;
+  --sq-line-pill: #dbe5fb;
+  --sq-line-table: #e6edf9;
+  --sq-line-row: #eef2fa;
+  --sq-line-bar: #e8effa;
+  --sq-line-record: #e1eafa;
+  --sq-line-composer: #bcd0fa;
+  --sq-line-composer-focus: #729bfe;
+
+  --sq-text: #17263d;
+  --sq-text-title: #182844;
+  --sq-text-input: #142a46;
+  --sq-text-sub: #213859;
+  --sq-text-body: #344b69;
+  --sq-text-answer: #435a78;
+  --sq-text-meta: #506582;
+  --sq-text-muted: #5d7090;
+  --sq-text-dim: #5e7291;
+  --sq-text-disabled: #617899;
+
+  --sq-status-default-fg: #435b7b;
+  --sq-status-default-bg: #eef3fb;
+  --sq-status-ok-fg: #14714d;
+  --sq-status-ok-bg: #e6f7ef;
+  --sq-status-warn-fg: #855000;
+  --sq-status-warn-bg: #fff1d9;
+  --sq-status-danger-fg: #a82538;
+  --sq-status-danger-bg: #ffedf0;
+  --sq-danger: #bc273b;
+  --sq-danger-btn: #be293b;
+  --sq-danger-hover-bg: #fff0f2;
+
+  --sq-shadow-launch: 0 7px 24px #174eb73d;
+  --sq-shadow-mark: 0 4px 12px #3459df33;
+  --sq-shadow-answer: 0 3px 13px #224a8d0b;
+  --sq-shadow-composer: 0 5px 22px #245add0e;
+  --sq-shadow-menu: 0 5px 18px #213b662b;
+  --sq-shadow-dialog: 0 18px 56px #152f5745;
+  --sq-shadow-search: 0 18px 54px #182e4c4d;
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  color: var(--sq-text);
+  background: var(--sq-bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+select,
+textarea,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--sq-focus);
+  outline-offset: 2px;
+}
+
+/* 全局浅色滚动条（严格还原原型） */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #d5dfeb #f7f9fc;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: #f7f9fc;
+  border-radius: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #d5dfeb;
+  border-radius: 8px;
+  border: 2px solid #f7f9fc;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: #bdccde;
+}
+
+*::-webkit-scrollbar-thumb:active {
+  background: #acbfd5;
+}
