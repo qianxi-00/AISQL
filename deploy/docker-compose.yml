@@ -51,3 +51,6 @@ services:
 networks:
   aisql-net:
     driver: bridge
+    ipam:
+      config:
+        - subnet: ${AISQL_DOCKER_SUBNET:-10.210.38.0/24}
