@@ -150,8 +150,8 @@ def extract_time_range(text: str, anchor_date: dt.date) -> tuple[str | None, str
         e = anchor_date.strftime("%Y-%m-%d")
         return s, e, f"{s} 至 {e}"
 
-    if any(k in text for k in ("历史累计", "全部历史", "全量历史")):
-        return None, None, "历史全量"
+    if any(k in text for k in ("历史上", "历史累计", "历史", "历年", "累计", "全量", "全部")):
+        return None, None, "历史累计"
 
     return None
 
@@ -753,25 +753,35 @@ class ThemeExecutor:
     ) -> ResultCardPayload:
         org = filters.org_name
         org_where = " AND s.org_area = :org_name" if org else ""
-        params: dict[str, Any] = {
-            "start_date": filters.start_date or "2026-12-01",
-            "end_date": filters.end_date or self.get_data_as_of(),
-        }
+        has_time = bool(filters.start_date and filters.end_date)
+        params: dict[str, Any] = {}
+        if has_time:
+            params["start_date"] = filters.start_date
+            params["end_date"] = filters.end_date
         if org:
             params["org_name"] = org
+
+        new_time_cond = (
+            " AND COALESCE(p.start_time, p.create_time) >= :start_date"
+            " AND COALESCE(p.start_time, p.create_time) <= CONCAT(:end_date, ' 23:59:59')"
+            if has_time
+            else ""
+        )
+        red_time_cond = (
+            " AND COALESCE(p.actual_end_time, p.end_time, p.update_time) >= :start_date"
+            " AND COALESCE(p.actual_end_time, p.end_time, p.update_time) <= CONCAT(:end_date, ' 23:59:59')"
+            if has_time
+            else ""
+        )
 
         # 1. Core KPIs
         r_kpi = self._run_guarded(
             f"""
             SELECT
               SUM(CASE WHEN p.is_del = 0 AND p.correction_status = '11' THEN 1 ELSE 0 END) AS active_cnt,
-              SUM(CASE WHEN p.is_del = 0 AND p.correction_status = '11'
-                        AND COALESCE(p.start_time, p.create_time) >= :start_date
-                        AND COALESCE(p.start_time, p.create_time) <= CONCAT(:end_date, ' 23:59:59')
+              SUM(CASE WHEN p.is_del = 0 AND p.correction_status = '11'{new_time_cond}
                        THEN 1 ELSE 0 END) AS period_new,
-              SUM(CASE WHEN p.is_del = 1
-                        AND COALESCE(p.actual_end_time, p.end_time, p.update_time) >= :start_date
-                        AND COALESCE(p.actual_end_time, p.end_time, p.update_time) <= CONCAT(:end_date, ' 23:59:59')
+              SUM(CASE WHEN p.is_del = 1{red_time_cond}
                        THEN 1 ELSE 0 END) AS period_reduced,
               SUM(CASE WHEN p.is_del = 0 AND p.correction_status = '11' AND p.inmates_type = 2 THEN 1 ELSE 0 END) AS key_manage_cnt,
               SUM(CASE WHEN p.is_del = 0 AND p.correction_status = '11' AND p.inmates_type = 3 THEN 1 ELSE 0 END) AS special_manage_cnt

@@ -533,3 +533,81 @@ def test_open_text2sql_self_repair_and_echarts_recommendation(tmp_path: Path) ->
         echarts_blk = next(b for b in card["blocks"] if b["type"] == "echarts")
         assert echarts_blk["chart_type"] == "line"
 
+
+def test_wave4_routing_all_time_duration_semantics_and_single_row_chart(tmp_path: Path) -> None:
+    """Verify #41 fixes: Q1-Q5 route to text2sql, all-time parsing, leave duration examples, single-row chart logic."""
+    import datetime as dt
+    from app.agent.graph import recommend_echarts_block
+    from app.semantic.themes import extract_time_range
+
+    # 1. All-time expressions return (None, None, "历史累计")
+    anchor = dt.date(2026, 12, 22)
+    for phrase in ("历史上已解矫人数", "历年移出统计", "累计请假次数", "全部在矫记录"):
+        parsed = extract_time_range(phrase, anchor)
+        assert parsed == (None, None, "历史累计"), f"Failed on phrase: {phrase}"
+
+    # 2. Single-row chart recommendation: never 1-point line chart
+    single_multi = recommend_echarts_block(
+        ["stat_month", "total_cnt", "pass_cnt", "fail_cnt"],
+        [{"stat_month": "2026-11", "total_cnt": 109, "pass_cnt": 5, "fail_cnt": 104}],
+        title="月度考核",
+    )
+    assert single_multi is not None
+    assert single_multi["chart_type"] == "bar"
+    assert len(single_multi["series"][0]["data"]) == 3
+
+    single_scalar = recommend_echarts_block(
+        ["stat_month", "total_cnt"],
+        [{"stat_month": "2026-11", "total_cnt": 109}],
+        title="单指标",
+    )
+    assert single_scalar is None
+
+    # Multi-row skips *_id / *_code columns when choosing numeric Y-axis metric
+    id_skip_chart = recommend_echarts_block(
+        ["leave_record_id", "leave_type", "leave_hours"],
+        [
+            {"leave_record_id": 399, "leave_type": "普通外出", "leave_hours": 192.0},
+            {"leave_record_id": 495, "leave_type": "经常性跨市", "leave_hours": 72.0},
+        ],
+        title="请假时长排行",
+    )
+    assert id_skip_chart is not None
+    assert id_skip_chart["y_field"] == "leave_hours"
+    assert id_skip_chart["series"][0]["data"][0]["value"] == 192.0
+
+    # 3. Q1~Q5 all route to text2sql, while preset indicator prompt stays theme(indicator)
+    app = create_app(_make_settings(tmp_path, debug_trace=True))
+    with TestClient(app) as client:
+        catalog = app.state.container.catalog
+        leave_tbl = catalog.table_map["t_sj_leave_record"]
+        dur_col = next(c for c in leave_tbl["core_columns"] if c["name"] == "duration")
+        assert "192小时" in (dur_col.get("examples") or [])
+        assert "120分钟" in (dur_col.get("examples") or [])
+        assert "TIMESTAMPDIFF" in dur_col.get("comment", "")
+
+        adhoc_questions = [
+            "请统计各区在矫对象中不同管理级别的人数分布",
+            "统计2026年11月社区矫正对象月度考核达标人数和未达标人数",
+            "查询外出请假时长最长的前10条请假记录，显示请假类型和时长",
+            "按月份统计2026年下半年每个月的心理测评报告份数趋势",
+            "统计历史上已期满解矫、终止或移出的人数按结束类型分布",
+        ]
+        for q in adhoc_questions:
+            r = client.post("/api/v1/chat/stream", json={"question": q, "debug_trace": True})
+            assert r.status_code == 200
+            ev = _parse_sse(r.text)
+            route_tr = next(e for e in ev if e["type"] == "trace" and e["step"] == "route")
+            assert route_tr["detail"]["route"] == "text2sql", f"Misrouted: {q} -> {route_tr['detail']}"
+
+        # Preset indicator prompt with "占比" MUST stay on theme(indicator)
+        r_ind = client.post(
+            "/api/v1/chat/stream",
+            json={"question": "本月危险性评估指标：文化程度的数量和占比", "debug_trace": True},
+        )
+        ev_ind = _parse_sse(r_ind.text)
+        route_ind = next(e for e in ev_ind if e["type"] == "trace" and e["step"] == "route")
+        assert route_ind["detail"]["route"] == "theme"
+        assert route_ind["detail"]["theme_id"] == "indicator"
+
+

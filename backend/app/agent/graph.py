@@ -28,11 +28,14 @@ _CHITCHAT_PATTERNS = (
     "你好", "您好", "hello", "hi", "你是谁", "你能做什么", "怎么用", "帮助", "谢谢", "再见", "拜拜", "功能介绍",
 )
 
-# Keywords indicating ad-hoc analytical queries that should route to Open Text-to-SQL
+# Keywords indicating fine-grained ad-hoc analytical queries that should route to Open Text-to-SQL
 _ADHOC_TEXT2SQL_HINTS = (
-    "月度考核", "达标率", "学习时长", "服务时长", "审批工单", "工单来源",
-    "一体机请假", "外呼状态", "活体抽查", "按月趋势", "按月统计", "sql",
-    "明细表", "平均", "同比", "环比", "多少条记录", "列出所有", "top", "前5", "前10", "前20",
+    "月度考核", "达标率", "达标", "学习时长", "服务时长", "审批工单", "工单来源",
+    "一体机请假", "外呼状态", "活体抽查", "按月趋势", "按月统计", "按月份", "按月", "按周", "按日", "按年",
+    "趋势", "sql", "明细表", "明细清单", "平均", "同比", "环比", "多少条记录", "列出所有",
+    "top", "前5", "前10", "前20", "最长", "最短", "最多", "最少", "时长",
+    "管理级别", "各管理", "结束类型", "end_type", "不同", "分别", "对比",
+    "历史上", "历年", "超过", "交叉",
 )
 
 _DOMAIN_HINTS = (
@@ -93,27 +96,64 @@ def extract_xml_sql(content: str) -> tuple[str, str]:
     return strip_sql_fences(content), reasoning
 
 
+def _is_id_column(col_name: str) -> bool:
+    low = col_name.strip().lower()
+    return (
+        low in ("id", "code", "no", "sqjzrybh")
+        or low.endswith("_id")
+        or low.endswith("_code")
+        or low.endswith("_no")
+    )
+
+
 def recommend_echarts_block(columns: list[str], rows: list[dict[str, Any]], title: str) -> dict[str, Any] | None:
-    """Auto-recommend bar/line/pie chart when query rows contain a label + numeric metric."""
+    """Auto-recommend bar/line/pie chart; never emit a 1-point line chart for single-row results."""
     if not rows or len(columns) < 2:
         return None
 
-    # Find first categorical/date column and first numeric column
+    # Single-row result: never draw a 1-point line chart; compare multiple numeric metric columns as bar chart
+    if len(rows) < 2:
+        row0 = rows[0]
+        numeric_cols = [
+            col
+            for col in columns
+            if isinstance(row0.get(col), (int, float)) and not isinstance(row0.get(col), bool)
+        ]
+        metric_cols = [c for c in numeric_cols if not _is_id_column(c)] or numeric_cols
+        if len(metric_cols) >= 2:
+            return {
+                "type": "echarts",
+                "title": title,
+                "chart_type": "bar",
+                "x_field": "metric",
+                "y_field": "value",
+                "series": [
+                    {
+                        "name": "数值",
+                        "data": [{"name": col, "value": row0[col]} for col in metric_cols[:12]],
+                    }
+                ],
+            }
+        return None
+
+    # Multi-row result: find first categorical/date column and best numeric metric column (skip ID/code cols first)
     label_col: str | None = None
-    num_col: str | None = None
+    numeric_candidates: list[str] = []
     for col in columns:
         sample = next((r[col] for r in rows if r.get(col) is not None), None)
         if sample is None:
             continue
         if isinstance(sample, (int, float)) and not isinstance(sample, bool):
-            if num_col is None:
-                num_col = col
+            numeric_candidates.append(col)
         else:
             if label_col is None:
                 label_col = col
 
-    if not label_col or not num_col:
+    if not label_col or not numeric_candidates:
         return None
+
+    non_id_metrics = [c for c in numeric_candidates if not _is_id_column(c)]
+    num_col = non_id_metrics[0] if non_id_metrics else numeric_candidates[0]
 
     sample_label = str(rows[0].get(label_col, ""))
     is_time = bool(re.match(r"^\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?$", sample_label))
@@ -310,9 +350,26 @@ class QueryAgent:
         has_domain = any(h in q for h in _DOMAIN_HINTS) or bool(_TABLE_LITERAL_RE.search(q))
         is_greeting = any(p in q_lower for p in _CHITCHAT_PATTERNS) and not has_domain
 
+        preset_prompts = {
+            str(t.get("prompt", "")).strip(): t.get("id")
+            for t in self.catalog.themes
+            if t.get("prompt")
+        }
+        for kpi in self.catalog.overview_kpis:
+            kp = str(kpi.get("prompt", "")).strip()
+            if kp and kp not in preset_prompts:
+                preset_prompts[kp] = self._classify_theme(kp)
+
         if is_greeting or (not has_domain and len(q) <= 12):
             route = "chitchat"
-        elif _TABLE_LITERAL_RE.search(q) or any(h in q_lower for h in _ADHOC_TEXT2SQL_HINTS):
+        elif q.strip() in preset_prompts and preset_prompts[q.strip()]:
+            route = "theme"
+            theme_id = str(preset_prompts[q.strip()])
+        elif (
+            _TABLE_LITERAL_RE.search(q)
+            or any(h in q_lower for h in _ADHOC_TEXT2SQL_HINTS)
+            or ("占比" in q and not any(k in q for k in ("危险性评估指标", "指标分布", "三级指标")))
+        ):
             route = "text2sql"
         else:
             theme_id = self._classify_theme(rewritten)

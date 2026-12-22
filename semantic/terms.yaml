@@ -60,10 +60,10 @@ terms:
     rule: "t_sj_telephone_report_summary 使用 is_del = 0；t_sj_outbound_personal 过滤 type = 0 且不可用 personal_id 直连主档，仅按 dept_code/dept_name 聚合。"
 
   - term: "请假外出"
-    synonyms: ["请假", "外出", "销假", "跨市请假", "普通外出", "经常性跨市", "审批工单"]
+    synonyms: ["请假", "外出", "销假", "跨市请假", "普通外出", "经常性跨市", "审批工单", "请假时长"]
     tables: ["t_sj_leave_record", "t_sjytj_leave_record", "t_sys_workflow_order"]
     dicts: ["QJLX"]
-    rule: "请假表软删除列为 MySQL 保留字，必须写 `delete` = 0；duration 为字符串小时数，聚合需 CAST。"
+    rule: "请假表软删除列为 MySQL 保留字，必须写 `delete` = 0；duration 为含中文单位字符串（如 '192小时'、'120分钟'），严禁纯数字 REGEXP 过滤，时长排行/聚合优先用 ROUND(TIMESTAMPDIFF(MINUTE, start_time, end_time) / 60.0, 2)。"
 
   - term: "定位与预警"
     synonyms: ["定位", "打卡", "缺卡", "漏卡", "超时", "越界", "定位异常", "定位预警", "基站越界", "越界审批", "提交率"]

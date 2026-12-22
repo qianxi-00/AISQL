@@ -85,10 +85,12 @@ business_rules:
       t_sj_prisonerinfo_detail.time 为 'yyyy-MM' 字符串，28 项考核指标存放在 json 列（varchar(2550)）。
       提取时须先过滤 JSON_VALID(json) = 1，再使用 JSON_UNQUOTE(JSON_EXTRACT(json, '$.<key>')) 并按需 CAST 为 DECIMAL/UNSIGNED。
   - id: leave_table_and_duration
-    title: "请假双表与时长类型说明"
+    title: "请假双表与时长核算规范（高危：duration 含中文单位）"
     rule: |
       管理后台请假主表为 t_sj_leave_record（87 行），一体机请假表为 t_sjytj_leave_record（93 行），两表软删除列均为保留字 `delete`；
-      t_sj_leave_record.leave_type 实际取值为 '普通外出'、'经常性跨市'、''（与注释“事假、病假、其它”不符）；duration 存为 varchar(30) 小时字符串，数值聚合需 CAST。
+      t_sj_leave_record.leave_type 实际取值为 '普通外出'、'经常性跨市'、''（与注释“事假、病假、其它”不符）；
+      t_sj_leave_record.duration 存为带中文单位的混合字符串（如 '192小时'、'0.1小时'、'120分钟'、'45分钟'），并非纯数字！
+      核算请假时长排行或数值聚合时，优先使用 ROUND(TIMESTAMPDIFF(MINUTE, start_time, end_time) / 60.0, 2) 计算请假小时数（配合 start_time IS NOT NULL AND end_time IS NOT NULL），严禁对 duration 使用纯数字 REGEXP 过滤（否则将过滤掉全部记录返回 0 行）。
 
 dictionaries:
   source_table: t_sj_terminal_dict
@@ -893,7 +895,7 @@ tables:
       - { name: type, type: "varchar(1)", comment: "省厅请假事由码（字典 QJLX：1就医,2就学,3诉讼,4家事/工作）" }
       - { name: leave_status, type: "tinyint(1)", comment: "请假状态：0未知, 1请假中, 2已销假", examples: ["2(75)", "1(12)"] }
       - { name: status, type: "tinyint(1)", comment: "记录状态：0正常, 1撤销" }
-      - { name: duration, type: "varchar(30)", comment: "请假时长(小时，存为字符串需CAST)" }
+      - { name: duration, type: "varchar(30)", comment: "请假时长展示文本（含中文单位且混存小时与分钟，非纯数字；时长排行/聚合优先用 TIMESTAMPDIFF(MINUTE, start_time, end_time) / 60.0，严禁纯数字 REGEXP 过滤）", examples: ["192小时", "0.1小时", "120分钟", "45分钟"] }
       - { name: org_code, type: "varchar(50)", comment: "管理机构编码(冗余)" }
       - { name: org_name, type: "varchar(50)", comment: "管理机构名称(冗余)" }
       - { name: start_time, type: datetime, comment: "请假开始时间" }
