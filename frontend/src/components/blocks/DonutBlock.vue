@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { SQ_PALETTE, formatNumberDisplay } from '@/data/fallback'
+import { SQ_PALETTE, formatNumberDisplay, localizeDisplayText } from '@/data/fallback'
 import type { DonutBlockData } from '@/types/api'
 
 const props = defineProps<{
@@ -47,9 +47,9 @@ const centerDisplayValue = computed(() => {
 
 const centerDisplayLabel = computed(() => {
   if (activeItem.value) {
-    return `${activeItem.value.name} (${formatPercent(activeItem.value.percent)})`
+    return `${localizeDisplayText(activeItem.value.name)} (${formatPercent(activeItem.value.percent)})`
   }
-  return props.block.center_label || '总计'
+  return localizeDisplayText(props.block.center_label) || '总计'
 })
 
 function formatPercent(percent: number | undefined): string {
@@ -61,10 +61,10 @@ function formatPercent(percent: number | undefined): string {
 
 <template>
   <section class="sq-block">
-    <h4 v-if="block.title">{{ block.title }}</h4>
+    <h4 v-if="block.title">{{ localizeDisplayText(block.title) }}</h4>
     <div class="sq-donut-block">
       <div class="sq-donut-wrap">
-        <div class="sq-donut" :style="donutStyle" role="img" :aria-label="block.title || '占比环形图'">
+        <div class="sq-donut" :style="donutStyle" role="img" :aria-label="localizeDisplayText(block.title) || '占比环形图'">
           <div class="sq-donut-hole">
             <b>{{ centerDisplayValue }}</b>
             <small :title="centerDisplayLabel">{{ centerDisplayLabel }}</small>
@@ -84,7 +84,9 @@ function formatPercent(percent: number | undefined): string {
             class="sq-legend-dot"
             :style="{ backgroundColor: SQ_PALETTE[idx % SQ_PALETTE.length] }"
           />
-          <span class="sq-legend-name" :title="item.name">{{ item.name }}</span>
+          <span class="sq-legend-name" :title="localizeDisplayText(item.name)">
+            {{ localizeDisplayText(item.name) }}
+          </span>
           <span class="sq-legend-val">
             {{ formatNumberDisplay(item.value) }}{{ item.unit || block.unit || '' }}（{{ formatPercent(item.percent) }}）
           </span>

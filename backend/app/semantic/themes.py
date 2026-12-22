@@ -911,7 +911,7 @@ class ThemeExecutor:
             },
             {
                 "type": "bars",
-                "title": "在矫对象罪名分布 TOP 10",
+                "title": "在矫对象罪名分布前 10 名",
                 "items": charge_items,
             },
             {
@@ -1000,7 +1000,7 @@ class ThemeExecutor:
         end_total = sum(int(r["cnt"]) for r in r_end.rows)
         end_map = {r["end_code"]: int(r["cnt"]) for r in r_end.rows}
 
-        # 2. Status change applications
+        # 2. Status change applications (translate approval_status to Chinese)
         r_apply = self._run_guarded(
             f"""
             SELECT
@@ -1010,7 +1010,15 @@ class ThemeExecutor:
                 WHEN 'TERMINATE' THEN '终止申请'
                 ELSE COALESCE(a.apply_type, '其他')
               END AS apply_type_label,
-              COALESCE(a.approval_status, 'UNKNOWN') AS approval_status,
+              CASE COALESCE(a.approval_status, 'UNKNOWN')
+                WHEN 'APPROVED' THEN '已审批通过'
+                WHEN 'WITHDRAWN' THEN '已撤回'
+                WHEN 'SOCIAL_PENDING' THEN '社矫待审批'
+                WHEN 'SOCIAL_REJECTED' THEN '社矫已驳回'
+                WHEN 'RECEIVE_PENDING' THEN '接收方待审批'
+                WHEN 'RECEIVE_REJECTED' THEN '接收方已驳回'
+                ELSE '其他状态'
+              END AS approval_status,
               COUNT(*) AS cnt
             FROM t_sj_status_change_apply a
             LEFT JOIN t_sfdn_prisonerinfo s ON a.prisoner_id = s.prisonerinfo_id AND s.del = 0

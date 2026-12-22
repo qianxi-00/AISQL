@@ -157,8 +157,7 @@ onBeforeUnmount(() => {
         <div>
           <h2>宿主业务系统嵌入效果演示</h2>
           <p>
-            右下角为可自由拖动的「智能问数」悬浮球（支持 Pointer Capture、5px 拖拽死区与四边 8px 视口钳位）。点击悬浮球即可弹出全屏智能问数工作台；外部系统亦可通过一行
-            <code>&lt;script src="/embed.js"&gt;</code> 无侵入接入。
+            右下角为可自由拖动的「智能问数」悬浮球（支持指针拖拽捕获、5 像素拖拽防误触与四边 8 像素视口边界保护）。点击悬浮球即可弹出全屏智能问数工作台；外部系统亦可通过一行脚本无侵入接入。
           </p>
         </div>
         <button type="button" class="sq-btn is-primary" @click="openWorkspace">
@@ -180,11 +179,11 @@ onBeforeUnmount(() => {
         <div class="sq-host-card">
           <span>安全访问模式</span>
           <strong>只读库直连</strong>
-          <small>AST 白名单护栏 + 行数上限保护</small>
+          <small>语法级白名单护栏 + 行数上限保护</small>
         </div>
         <div class="sq-host-card">
           <span>集成方式</span>
-          <strong>悬浮球 / iframe</strong>
+          <strong>悬浮球 / 内嵌窗口</strong>
           <small>兼容全屏独立部署与宿主弹窗嵌入</small>
         </div>
       </section>
@@ -216,8 +215,8 @@ onBeforeUnmount(() => {
           <h3><i class="ri-code-s-slash-line" style="color: #245ce6;" /> 宿主系统一行嵌入示例</h3>
           <div class="sq-sql-box">
             <div class="sq-sql-head">
-              <span>HTML 嵌入代码</span>
-              <span>public/embed.js</span>
+              <span>网页嵌入代码</span>
+              <span>悬浮球脚本</span>
             </div>
             <pre class="sq-sql-code">&lt;script
   src="/embed.js"

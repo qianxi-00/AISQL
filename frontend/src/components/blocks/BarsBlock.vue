@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { formatNumberDisplay } from '@/data/fallback'
+import { formatNumberDisplay, localizeDisplayText } from '@/data/fallback'
 import type { BarsBlockData, DistributionItem } from '@/types/api'
 
 const props = defineProps<{
@@ -30,10 +30,12 @@ function formatPercent(percent: number | undefined): string {
 
 <template>
   <section class="sq-block">
-    <h4 v-if="block.title">{{ block.title }}</h4>
+    <h4 v-if="block.title">{{ localizeDisplayText(block.title) }}</h4>
     <div v-if="block.items.length" class="sq-chart">
       <div v-for="(item, idx) in block.items" :key="`${item.name}-${idx}`" class="sq-bar">
-        <span class="sq-bar-label" :title="item.name">{{ item.name }}</span>
+        <span class="sq-bar-label" :title="localizeDisplayText(item.name)">
+          {{ localizeDisplayText(item.name) }}
+        </span>
         <span class="sq-track">
           <i :style="{ width: barWidth(item) }" />
         </span>
