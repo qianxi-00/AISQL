@@ -90,17 +90,37 @@ class LLMRouterClient:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.total_calls: int = 0
+        self._fast_client: OpenAI | None = None
+        self._reasoning_client: OpenAI | None = None
+        self._clients_by_timeout: dict[float, OpenAI] = {}
+        if settings.llm_configured:
+            self._fast_client = self._build_openai_client(settings.llm_fast_timeout_sec)
+            self._reasoning_client = self._build_openai_client(settings.llm_reasoning_timeout_sec)
+            self._clients_by_timeout[float(settings.llm_fast_timeout_sec)] = self._fast_client
+            self._clients_by_timeout[float(settings.llm_reasoning_timeout_sec)] = self._reasoning_client
 
-    def _client(self, timeout: float) -> OpenAI:
+    def _build_openai_client(self, timeout: float) -> OpenAI:
         return OpenAI(
             base_url=self.settings.llm_base_url,
             api_key=self.settings.llm_api_key,
             timeout=timeout,
         )
 
-    def call_fast_json(self, system: str, user: str) -> tuple[dict[str, Any], int]:
-        """Fast non-thinking JSON call with graceful fallback if endpoint lacks thinking/response_format params."""
+    def _client(self, timeout: float) -> OpenAI:
+        """Return a cached Keep-Alive OpenAI client for the requested timeout."""
+        key = float(timeout)
+        cached = self._clients_by_timeout.get(key)
+        if cached is not None:
+            return cached
+        client = self._build_openai_client(key)
+        self._clients_by_timeout[key] = client
+        return client
+
+    def call_fast_json(self, system: str, user: str, max_tokens: int = 900) -> tuple[dict[str, Any], int]:
+        """Fast non-thinking JSON call with bounded max_tokens and graceful retry on unsupported params."""
         t0 = time.perf_counter()
+        self.total_calls += 1
         client = self._client(self.settings.llm_fast_timeout_sec)
         messages = [
             {"role": "system", "content": system},
@@ -112,6 +132,7 @@ class LLMRouterClient:
             {
                 "model": model,
                 "temperature": 0.0,
+                "max_tokens": max_tokens,
                 "response_format": {"type": "json_object"},
                 "extra_body": {"thinking": {"type": "disabled"}},
                 "messages": messages,
@@ -119,12 +140,14 @@ class LLMRouterClient:
             {
                 "model": model,
                 "temperature": 0.0,
+                "max_tokens": max_tokens,
                 "response_format": {"type": "json_object"},
                 "messages": messages,
             },
             {
                 "model": model,
                 "temperature": 0.0,
+                "max_tokens": max_tokens,
                 "messages": messages,
             },
         ]
@@ -149,9 +172,10 @@ class LLMRouterClient:
 
         raise RuntimeError(f"Fast JSON LLM call failed: {last_exc}")
 
-    def call_reasoning(self, system: str, user: str) -> ReasoningResponse:
-        """Deep reasoning call with thinking enabled and NO temperature parameter (DeepSeek spec)."""
+    def call_reasoning(self, system: str, user: str, max_tokens: int = 4096) -> ReasoningResponse:
+        """Deep reasoning call with thinking enabled, bounded max_tokens, and NO temperature parameter."""
         t0 = time.perf_counter()
+        self.total_calls += 1
         client = self._client(self.settings.llm_reasoning_timeout_sec)
         messages = [
             {"role": "system", "content": system},
@@ -164,16 +188,19 @@ class LLMRouterClient:
             {
                 "model": model,
                 "reasoning_effort": effort,
+                "max_tokens": max_tokens,
                 "extra_body": {"thinking": {"type": "enabled"}},
                 "messages": messages,
             },
             {
                 "model": model,
+                "max_tokens": max_tokens,
                 "extra_body": {"thinking": {"type": "enabled"}},
                 "messages": messages,
             },
             {
                 "model": model,
+                "max_tokens": max_tokens,
                 "messages": messages,
             },
         ]

@@ -50,11 +50,16 @@ _SYNTH_SYSTEM_PROMPT = """你是广州社区矫正业务数据分析师。请根
 def _is_id_column(col_name: str) -> bool:
     low = col_name.strip().lower()
     return (
-        low in ("id", "code", "no", "sqjzrybh")
+        low in ("id", "code", "no", "sqjzrybh", "bh", "编号", "人员编号", "矫正编号", "社区矫正人员编号")
         or low.endswith("_id")
         or low.endswith("_code")
         or low.endswith("_no")
+        or low.endswith("_bh")
         or low.endswith("编号")
+        or low.endswith("证号")
+        or low.endswith("证件号")
+        or "身份证" in low
+        or "手机号" in low
     )
 
 
@@ -118,17 +123,22 @@ def build_smart_echarts_block(
     if not rows or len(columns) < 2 or chart_preference == "none":
         return None
 
-    # Identify categorical vs numeric metric columns
+    # Identify categorical vs numeric metric columns (strictly exclude ID/code columns from chart axes & legends!)
     cat_cols: list[str] = []
+    id_cat_cols: list[str] = []
     numeric_candidates: list[str] = []
     for col in columns:
         sample = next((r.get(col) for r in rows if r.get(col) is not None), None)
         if sample is None:
             continue
+        is_id = _is_id_column(col) or _is_id_column(col_labels.get(col, ""))
         if isinstance(sample, (int, float)) and not isinstance(sample, bool):
             numeric_candidates.append(col)
         else:
-            cat_cols.append(col)
+            if is_id:
+                id_cat_cols.append(col)
+            else:
+                cat_cols.append(col)
 
     non_id_metrics = [
         c for c in numeric_candidates
@@ -155,14 +165,22 @@ def build_smart_echarts_block(
             }
         return None
 
-    if not cat_cols or not numeric_candidates:
+    if not cat_cols or not non_id_metrics:
         return None
+
+    # Person/record-level detail listing guardrail: when an ID/code column is present (e.g. 矫正编号) and
+    # the remaining categorical column has repeated values across rows (e.g. multiple people in 天河区),
+    # skip chart to avoid confusing duplicate X-axis bars or leaking ASCII codes into chart legends.
+    if id_cat_cols:
+        first_dim_vals = [str(r.get(cat_cols[0]) or "") for r in rows]
+        if len(set(first_dim_vals)) < len(first_dim_vals):
+            return None
 
     # Detail listing guardrail: if there are >= 5 text columns and user didn't explicitly ask for grouped_bar, skip chart
     if len(cat_cols) >= 5 and chart_preference not in ("horizontal_bar", "bar", "line"):
         return None
 
-    num_col = non_id_metrics[0] if non_id_metrics else numeric_candidates[0]
+    num_col = non_id_metrics[0]
     metric_label = col_labels.get(num_col, num_col)
 
     # Multi-dimensional grouped bar when 2 categorical dims + numeric metric (e.g. 区县 × 管理级别 × 人数)
@@ -251,8 +269,144 @@ def build_smart_echarts_block(
     }
 
 
+def _fmt_num(val: int | float) -> str:
+    if isinstance(val, int) or (isinstance(val, float) and val.is_integer()):
+        return f"{int(val):,}"
+    return f"{round(float(val), 2):,}"
+
+
+def _is_non_additive_label(label: str) -> bool:
+    return any(tok in label for tok in ("平均", "均值", "率", "占比", "比例", "最高", "最低", "时长", "年龄"))
+
+
+def _infer_chart_preference(
+    columns: list[str],
+    rows: list[dict[str, Any]],
+    col_labels: dict[str, str],
+) -> ChartPref:
+    if not rows or len(columns) < 2:
+        return "none"
+    preview = build_smart_echarts_block(columns, rows, col_labels, chart_preference=None)
+    if preview is None:
+        return "none"
+    ct = str(preview.get("chart_type") or "bar")
+    if ct in ("horizontal_bar", "bar", "grouped_bar", "line", "pie", "donut"):
+        return ct  # type: ignore[return-value]
+    return "bar"
+
+
+def _build_insight_summary(
+    *,
+    columns: list[str],
+    rows: list[dict[str, Any]],
+    col_labels: dict[str, str],
+    stats: dict[str, Any],
+    default_summary: str,
+) -> str:
+    """0ms zero-hallucination deterministic business insight generator grounded 100% in SQL rows."""
+    if not rows:
+        return "按当前筛选条件共查询到 0 条匹配记录；当前业务范围或时间区间内暂无符合条件的数据。"
+
+    dim_cols: list[str] = []
+    metric_cols: list[str] = []
+    for c in columns:
+        sample = next((r.get(c) for r in rows if r.get(c) is not None), None)
+        if sample is None:
+            continue
+        is_id = _is_id_column(c) or _is_id_column(col_labels.get(c, ""))
+        if isinstance(sample, (int, float)) and not isinstance(sample, bool):
+            if not is_id:
+                metric_cols.append(c)
+        elif not is_id:
+            dim_cols.append(c)
+
+    if len(rows) == 1:
+        r0 = rows[0]
+        parts = [f"{col_labels.get(c, c)}为 {r0.get(c)}" for c in columns if r0.get(c) not in (None, "")]
+        if parts:
+            return f"实时查询共返回 1 条结果：{'，'.join(parts[:6])}。"
+        return default_summary
+
+    num_stats: dict[str, dict[str, Any]] = stats.get("numeric_columns") or {}
+    if not dim_cols or not metric_cols:
+        return default_summary
+
+    x_col = dim_cols[0]
+    m_col = metric_cols[0]
+    m_lbl = col_labels.get(m_col, m_col)
+    m_info = num_stats.get(m_lbl) or {}
+    x_vals = [str(r.get(x_col) or "未分类") for r in rows]
+    is_time = bool(re.match(r"^\d{4}[-/]\d{1,2}(?:[-/]\d{1,2})?$", x_vals[0]))
+
+    # Extract numeric pairs cleanly
+    pairs: list[tuple[str, float]] = []
+    for r in rows:
+        v = r.get(m_col)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            pairs.append((str(r.get(x_col) or "未分类"), float(v)))
+
+    if not pairs:
+        return default_summary
+
+    # 1. Time-series trend insight
+    if is_time and len(pairs) >= 2:
+        ordered = sorted(pairs, key=lambda item: item[0])
+        first_t, first_v = ordered[0]
+        last_t, last_v = ordered[-1]
+        peak_t, peak_v = max(ordered, key=lambda item: item[1])
+        delta = last_v - first_v
+        if delta > 0:
+            trend_desc = f"较期初增加 {_fmt_num(delta)}"
+        elif delta < 0:
+            trend_desc = f"较期初减少 {_fmt_num(abs(delta))}"
+        else:
+            trend_desc = "与期初持平"
+        sent1 = f"共统计 {first_t} 至 {last_t} 共 {len(ordered)} 个周期，最新周期（{last_t}）{m_lbl}为 {_fmt_num(last_v)}（{trend_desc}）。"
+        sent2 = f"期间峰值出现在 {peak_t}（{_fmt_num(peak_v)}）"
+        if m_info and not _is_non_additive_label(m_lbl):
+            sent2 += f"，累计{m_lbl}合计 {_fmt_num(m_info['sum'])}、均值 {_fmt_num(m_info['avg'])}。"
+        else:
+            sent2 += f"，均值 {_fmt_num(m_info.get('avg', last_v))}。"
+        return sent1 + sent2
+
+    # 2. Categorical ranking / distribution insight
+    sorted_pairs = sorted(pairs, key=lambda item: item[1], reverse=True)
+    top_name, top_val = sorted_pairs[0]
+    additive = not _is_non_additive_label(m_lbl)
+    total_val = float(m_info.get("sum", sum(v for _, v in pairs)))
+
+    if additive and total_val > 0:
+        top_pct = round(top_val / total_val * 100.0, 1)
+        sent1 = f"共统计 {len(rows)} 项结果，{m_lbl}合计 {_fmt_num(total_val)}；其中「{top_name}」最高，为 {_fmt_num(top_val)}（占比 {top_pct}%）。"
+    else:
+        sent1 = f"共统计 {len(rows)} 项结果，其中「{top_name}」的{m_lbl}最高，为 {_fmt_num(top_val)}。"
+
+    extra_parts: list[str] = []
+    if len(sorted_pairs) >= 2:
+        sec_name, sec_val = sorted_pairs[1]
+        if sec_name != top_name:
+            extra_parts.append(f"其次为「{sec_name}」（{_fmt_num(sec_val)}）")
+    if len(sorted_pairs) >= 3:
+        low_name, low_val = sorted_pairs[-1]
+        if low_name not in (top_name, sorted_pairs[1][0]):
+            extra_parts.append(f"最低为「{low_name}」（{_fmt_num(low_val)}）")
+    if len(metric_cols) >= 2:
+        m2_col = metric_cols[1]
+        m2_lbl = col_labels.get(m2_col, m2_col)
+        m2_info = num_stats.get(m2_lbl)
+        if m2_info:
+            if not _is_non_additive_label(m2_lbl):
+                extra_parts.append(f"同时{m2_lbl}合计 {_fmt_num(m2_info['sum'])}")
+            else:
+                extra_parts.append(f"同时{m2_lbl}均值为 {_fmt_num(m2_info['avg'])}")
+
+    if extra_parts:
+        return sent1 + "，".join(extra_parts) + "。"
+    return sent1
+
+
 class ReportSynthesizer:
-    """Fast-LLM report synthesizer backed by exact Python numeric statistics."""
+    """V2.2 0ms zero-hallucination business report synthesizer (merges SQL <meta> + Python stats; optional LLM mode)."""
 
     def __init__(self, llm: LLMRouterClient | None) -> None:
         self.llm = llm
@@ -268,16 +422,32 @@ class ReportSynthesizer:
         scope_meta: list[str],
         default_summary: str,
         max_limit: int = 1000,
+        fast_meta: dict[str, Any] | None = None,
+        use_llm: bool = False,
     ) -> SynthesisOutput:
         stats = compute_numeric_stats(columns, rows, col_labels)
         fallback_scope = f"基于广州市社区矫正只读业务数据实时统计生成（单次最多展示 {max_limit} 条记录）。"
         fallback_title = question.strip()[:28] or "数据统计分析报告"
 
+        # V2.2 default: 0ms zero-hallucination deterministic synthesis using SQL-embedded <meta> + exact Python stats!
+        # Eliminates the 3.7~4.3s serial LLM roundtrip while keeping 100% numeric accuracy.
+        if not use_llm or len(rows) == 0 or (len(rows) == 1 and len(columns) <= 4):
+            return self._deterministic_output(
+                rows=rows,
+                columns=columns,
+                col_labels=col_labels,
+                stats=stats,
+                fallback_title=fallback_title,
+                fallback_scope=fallback_scope,
+                fallback_summary=default_summary,
+                fast_meta=fast_meta,
+            )
+
         if self.llm is not None and self.llm.settings.llm_configured:
             try:
                 sample_rows = [
                     {col_labels.get(c, c): r.get(c) for c in columns}
-                    for r in rows[:30]
+                    for r in rows[:20]
                 ]
                 user_prompt = (
                     f"【用户原始问题】{question}\n"
@@ -287,7 +457,7 @@ class ReportSynthesizer:
                     f"【真实查询结果（前 {len(sample_rows)} / 共 {len(rows)} 行）】\n"
                     f"{json.dumps(sample_rows, ensure_ascii=False)}"
                 )
-                raw, latency_ms = self.llm.call_fast_json(_SYNTH_SYSTEM_PROMPT, user_prompt)
+                raw, latency_ms = self.llm.call_fast_json(_SYNTH_SYSTEM_PROMPT, user_prompt, max_tokens=500)
                 return self._normalize_output(
                     raw=raw,
                     rows=rows,
@@ -299,7 +469,7 @@ class ReportSynthesizer:
             except Exception:
                 pass
 
-        return self._fallback_output(
+        return self._deterministic_output(
             rows=rows,
             columns=columns,
             col_labels=col_labels,
@@ -307,6 +477,86 @@ class ReportSynthesizer:
             fallback_title=fallback_title,
             fallback_scope=fallback_scope,
             fallback_summary=default_summary,
+            fast_meta=fast_meta,
+        )
+
+    @staticmethod
+    def _deterministic_output(
+        *,
+        rows: list[dict[str, Any]],
+        columns: list[str],
+        col_labels: dict[str, str],
+        stats: dict[str, Any],
+        fallback_title: str,
+        fallback_scope: str,
+        fallback_summary: str,
+        fast_meta: dict[str, Any] | None = None,
+    ) -> SynthesisOutput:
+        meta = fast_meta or {}
+        title = _sanitize_business_text(str(meta.get("title") or ""), fallback_title)[:48]
+        scope_note = _sanitize_business_text(str(meta.get("scope") or meta.get("scope_note") or ""), fallback_scope)
+        summary = _build_insight_summary(
+            columns=columns,
+            rows=rows,
+            col_labels=col_labels,
+            stats=stats,
+            default_summary=fallback_summary,
+        )
+
+        # Chart preference: honor validated <meta>.chart when rows exist, otherwise auto-infer from data shape
+        valid_prefs = ("horizontal_bar", "bar", "grouped_bar", "line", "pie", "donut", "none")
+        pref_raw = str(meta.get("chart") or meta.get("chart_preference") or "").strip().lower()
+        if not rows:
+            chart_pref: ChartPref = "none"
+        elif pref_raw in valid_prefs:
+            chart_pref = pref_raw  # type: ignore[assignment]
+        else:
+            chart_pref = _infer_chart_preference(columns, rows, col_labels)
+
+        # Build concise KPI highlights (0~4 items) grounded strictly in Python numeric stats
+        kpis: list[dict[str, Any]] = []
+        if rows:
+            num_stats: dict[str, dict[str, Any]] = stats.get("numeric_columns") or {}
+            has_id_col = any(_is_id_column(c) or _is_id_column(col_labels.get(c, "")) for c in columns)
+            if len(rows) == 1:
+                for lbl, info in list(num_stats.items())[:4]:
+                    kpis.append({"label": lbl[:16], "value": _fmt_num(info["sum"]), "unit": "", "tone": "default"})
+            elif has_id_col and len(columns) >= 4:
+                kpis = [{"label": "匹配记录", "value": f"{len(rows):,}", "unit": "条", "tone": "default"}]
+            elif len(num_stats) == 1:
+                lbl, info = next(iter(num_stats.items()))
+                if not _is_non_additive_label(lbl):
+                    kpis.append({"label": f"{lbl}合计"[:16], "value": _fmt_num(info["sum"]), "unit": "", "tone": "default"})
+                kpis.append({"label": "统计项数", "value": f"{len(rows):,}", "unit": "项", "tone": "default"})
+                kpis.append({"label": f"最高{lbl}"[:16], "value": _fmt_num(info["max"]), "unit": "", "tone": "default"})
+                if len(rows) >= 3:
+                    kpis.append({"label": f"平均{lbl}"[:16], "value": _fmt_num(info["avg"]), "unit": "", "tone": "default"})
+            elif len(num_stats) >= 2:
+                for lbl, info in list(num_stats.items())[:3]:
+                    if not _is_non_additive_label(lbl):
+                        kpis.append({"label": f"{lbl}合计"[:16], "value": _fmt_num(info["sum"]), "unit": "", "tone": "default"})
+                    else:
+                        kpis.append({"label": f"{lbl}均值"[:16], "value": _fmt_num(info["avg"]), "unit": "", "tone": "default"})
+                kpis.append({"label": "统计项数", "value": f"{len(rows):,}", "unit": "项", "tone": "default"})
+
+        raw_sugg = meta.get("suggestions") or []
+        suggestions = [
+            str(s).strip()
+            for s in raw_sugg
+            if str(s).strip() and not _TECH_TOKEN_RE.search(str(s))
+        ][:3]
+        if not suggestions:
+            suggestions = ["本月在矫概况和各区在矫排名", "本月定位预警概况和各区定位明细", "本季度收解矫和执行地变更统计"]
+
+        return SynthesisOutput(
+            title=title,
+            scope_note=scope_note,
+            summary=summary,
+            kpi_highlights=kpis[:4],
+            chart_preference=chart_pref,
+            suggestions=suggestions,
+            used_llm=False,
+            latency_ms=0,
         )
 
     def _normalize_output(

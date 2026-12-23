@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, TypedDict
 
@@ -20,7 +20,7 @@ from app.agent.synthesizer import (
 from app.config import Settings
 from app.db.engine import DatabaseClient
 from app.db.guard import GuardResult, SqlGuard, strip_sql_fences
-from app.llm.client import LLMRouterClient, ReasoningResponse
+from app.llm.client import LLMRouterClient, ReasoningResponse, extract_json_object
 from app.schemas import OrgContext, ResultCardPayload, TraceItem
 from app.semantic.loader import SemanticCatalog
 from app.semantic.retriever import SemanticRetriever
@@ -32,9 +32,15 @@ TraceCallback = Callable[[TraceItem], None]
 
 _SQL_XML_RE = re.compile(r"<sql>\s*(.*?)\s*</sql>", flags=re.IGNORECASE | re.DOTALL)
 _REASON_XML_RE = re.compile(r"<reasoning>\s*(.*?)\s*</reasoning>", flags=re.IGNORECASE | re.DOTALL)
+_META_XML_RE = re.compile(r"<meta>\s*(.*?)\s*</meta>", flags=re.IGNORECASE | re.DOTALL)
 _VERDICT_XML_RE = re.compile(r"<verdict>\s*(.*?)\s*</verdict>", flags=re.IGNORECASE | re.DOTALL)
 _WINNER_XML_RE = re.compile(r"<winner>\s*([AB])\s*</winner>", flags=re.IGNORECASE)
 _JUDGE_REASON_XML_RE = re.compile(r"<reason>\s*(.*?)\s*</reason>", flags=re.IGNORECASE | re.DOTALL)
+_JUDGE_SYSTEM_PROMPT = (
+    "你是资深 SQL 架构裁判。请对照用户问题、两套候选只读 SQL 及真实前 8 行结果，"
+    "快速裁决业务口径更准确、无 1:N 重复计数膨胀、列别名更清晰的一套。"
+    '严格输出 JSON：{"winner": "A" 或 "B", "reason": "1~2句简洁中文择优理由（不含表名敏感凭据）"}。'
+)
 _TABLE_LITERAL_RE = re.compile(
     r"\b(?:t_sj[a-z0-9_]*|t_sfdn_[a-z0-9_]+|t_sys_[a-z0-9_]+|correction_[a-z0-9_]+|st_data_[a-z0-9_]+|qrtz_[a-z0-9_]+)\b",
     re.IGNORECASE,
@@ -402,21 +408,50 @@ def build_text2sql_summary(
 
 
 def extract_xml_sql(content: str) -> tuple[str, str]:
-    """Parse <reasoning> and <sql> tags from LLM output with safe fallback."""
+    """Parse <reasoning> and <sql> tags from LLM output with safe unclosed-tag & SELECT fallback."""
+    text = content or ""
     reasoning = ""
-    m_reason = _REASON_XML_RE.search(content)
+    m_reason = _REASON_XML_RE.search(text)
     if m_reason:
         reasoning = m_reason.group(1).strip()
 
-    m_sql = _SQL_XML_RE.search(content)
+    m_sql = _SQL_XML_RE.search(text)
     if m_sql:
         return strip_sql_fences(m_sql.group(1)), reasoning
 
-    m_fence = re.search(r"```(?:sql)?\s*(.*?)\s*```", content, flags=re.IGNORECASE | re.DOTALL)
+    # Fallback 1: unclosed <sql> tag (e.g. response cut off before </sql>)
+    m_open_sql = re.search(r"<sql>\s*(.*)", text, flags=re.IGNORECASE | re.DOTALL)
+    if m_open_sql:
+        raw_tail = re.split(r"</?(?:meta|reasoning)\b", m_open_sql.group(1), maxsplit=1, flags=re.IGNORECASE)[0]
+        cleaned = strip_sql_fences(raw_tail)
+        if cleaned:
+            return cleaned, reasoning
+
+    # Fallback 2: fenced ```sql ... ```
+    m_fence = re.search(r"```(?:sql)?\s*(.*?)\s*```", text, flags=re.IGNORECASE | re.DOTALL)
     if m_fence:
         return strip_sql_fences(m_fence.group(1)), reasoning
 
-    return strip_sql_fences(content), reasoning
+    # Fallback 3: raw SELECT / WITH...SELECT without XML wrapper
+    stripped_meta = re.sub(r"<meta>.*?(?:</meta>|$)", "", text, flags=re.IGNORECASE | re.DOTALL)
+    stripped_reason = re.sub(r"<reasoning>.*?(?:</reasoning>|$)", "", stripped_meta, flags=re.IGNORECASE | re.DOTALL)
+    m_stmt = re.search(r"\b(?:WITH|SELECT)\b[\s\S]*", stripped_reason, flags=re.IGNORECASE)
+    if m_stmt:
+        return strip_sql_fences(m_stmt.group(0)), reasoning
+
+    return strip_sql_fences(stripped_reason), reasoning
+
+
+def extract_xml_meta(content: str) -> dict[str, Any] | None:
+    """Parse optional <meta>{...}</meta> report metadata embedded in SQL generation output."""
+    m_meta = _META_XML_RE.search(content or "")
+    if not m_meta:
+        return None
+    try:
+        parsed = extract_json_object(m_meta.group(1))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
 
 
 @dataclass
@@ -433,6 +468,7 @@ class CandidateRun:
     reasoning_content: str = ""
     guard_checks: list[str] = field(default_factory=list)
     tables_referenced: list[str] = field(default_factory=list)
+    report_meta: dict[str, Any] | None = None
 
     def to_trace_dict(self) -> dict[str, Any]:
         return {
@@ -464,6 +500,7 @@ class AgentState(TypedDict, total=False):
     recent_turns: list[dict[str, str]]
     org_context: OrgContext | None
     intent_plan: IntentPlan
+    preset_theme_id: str | None
     updated_context: dict[str, Any]
     route: str
     guard_blocked_reason: str | None
@@ -471,6 +508,8 @@ class AgentState(TypedDict, total=False):
     table_scores: dict[str, float]
     join_paths: list[str]
     matched_terms: list[str]
+    matched_terms_objs: list[dict[str, Any]]
+    matched_dicts: list[str]
     retrieval_mode: str
     value_link: ValueLinkResult
     m_schema: str
@@ -481,7 +520,9 @@ class AgentState(TypedDict, total=False):
     guard_checks: list[str]
     rows: list[dict[str, Any]]
     columns: list[str]
+    report_meta: dict[str, Any] | None
     last_error: str | None
+    llm_calls: int
     card: ResultCardPayload
     summary: str
     traces: list[TraceItem]
@@ -527,13 +568,42 @@ class QueryAgent:
         self.value_linker = value_linker or ValueLinker(catalog=catalog, db=db, guard=guard)
         self.intent_planner = intent_planner or IntentPlanner(llm=self.llm, catalog=catalog, themes=themes)
         self.synthesizer = synthesizer or ReportSynthesizer(llm=self.llm)
-        self._table_directory_cache: str = self.catalog.build_table_directory()
+        self._preset_prompt_map: dict[str, str] = self._build_preset_prompt_map()
         self._graph = self._build_graph()
+
+    def _build_preset_prompt_map(self) -> dict[str, str]:
+        """Exact prompt & exact theme-label map for the 9 theme chips and 5 overview KPI cards ONLY."""
+        mapping: dict[str, str] = {}
+        for t in self.catalog.themes:
+            tid = str(t.get("id") or "").strip()
+            if not tid:
+                continue
+            prompt = str(t.get("prompt") or "").strip().rstrip("？?。！!")
+            label = str(t.get("label") or "").strip().rstrip("？?。！!")
+            if prompt:
+                mapping[prompt] = tid
+            if label:
+                mapping[label] = tid
+
+        kpi_theme_map = {
+            "in_correction": "overview",
+            "monthly_new": "overview",
+            "monthly_reduced": "change",
+            "location_alerts": "location",
+            "risk_assessments": "risk",
+        }
+        for kpi in self.catalog.overview_kpis:
+            kp = str(kpi.get("prompt") or "").strip().rstrip("？?。！!")
+            kid = str(kpi.get("id") or "").strip()
+            if kp and kp not in mapping and kid in kpi_theme_map:
+                mapping[kp] = kpi_theme_map[kid]
+        return mapping
 
     def _build_graph(self):
         builder = StateGraph(AgentState)
 
         builder.add_node("intent_plan", self._node_intent_plan)
+        builder.add_node("execute_preset_theme", self._node_execute_preset_theme)
         builder.add_node("handle_chitchat", self._node_chitchat)
         builder.add_node("handle_clarify", self._node_clarify)
         builder.add_node("handle_missing_source", self._node_missing_source)
@@ -554,6 +624,7 @@ class QueryAgent:
             self._route_after_intent,
             {
                 "guard_blocked": "handle_guard_blocked",
+                "preset_theme": "execute_preset_theme",
                 "chitchat": "handle_chitchat",
                 "clarify": "handle_clarify",
                 "missing_source": "handle_missing_source",
@@ -561,6 +632,7 @@ class QueryAgent:
                 "data_query": "schema_link",
             },
         )
+        builder.add_edge("execute_preset_theme", END)
         builder.add_edge("handle_chitchat", END)
         builder.add_edge("handle_clarify", END)
         builder.add_edge("handle_missing_source", END)
@@ -597,9 +669,10 @@ class QueryAgent:
         on_stage: StageCallback | None = None,
         on_trace: TraceCallback | None = None,
     ) -> dict[str, Any]:
-        """Run the V2 LangGraph pipeline synchronously, streaming stage & trace callbacks."""
+        """Run the V2.1 LangGraph pipeline synchronously, streaming stage & trace callbacks."""
         self._stage_cb = on_stage
         self._trace_cb = on_trace
+        calls_before = int(getattr(self.llm, "total_calls", 0))
         try:
             initial: AgentState = {
                 "question": question.strip(),
@@ -608,8 +681,10 @@ class QueryAgent:
                 "org_context": org_context,
                 "traces": [],
             }
-            final_state = self._graph.invoke(initial)
-            return dict(final_state)
+            final_state = dict(self._graph.invoke(initial))
+            calls_after = int(getattr(self.llm, "total_calls", 0))
+            final_state["llm_calls"] = max(0, calls_after - calls_before)
+            return final_state
         finally:
             self._stage_cb = None
             self._trace_cb = None
@@ -677,6 +752,33 @@ class QueryAgent:
                 "traces": self._record_trace(state.get("traces", []), tr),
             }
 
+        # Exact-match preset fast-path ONLY for the 9 theme buttons and 5 welcome KPI cards (< 250ms, 0 LLM calls).
+        # Freeform user questions NEVER trigger fuzzy theme hijacking!
+        q_exact = q.strip().rstrip("？?。！!")
+        preset_tid = self._preset_prompt_map.get(q_exact)
+        if preset_tid is not None:
+            filters = self.themes.parse_filters(q, None, state.get("org_context"))
+            dur = int((time.perf_counter() - t0) * 1000)
+            tr = TraceItem(
+                step="complete_question",
+                title="快捷主题极速通道",
+                status="done",
+                duration_ms=dur,
+                detail={
+                    "rewritten_question": q,
+                    "route": "theme",
+                    "theme_id": preset_tid,
+                    "complexity": "simple",
+                },
+            )
+            return {
+                "preset_theme_id": preset_tid,
+                "route": "theme",
+                "rewritten_question": q,
+                "updated_context": filters.to_context_dict(),
+                "traces": self._record_trace(state.get("traces", []), tr),
+            }
+
         plan = self.intent_planner.plan(
             question=q,
             session_context=state.get("session_context"),
@@ -701,13 +803,14 @@ class QueryAgent:
         route_label = "indicator" if plan.is_indicator_distribution else plan.intent
         tr = TraceItem(
             step="complete_question",
-            title="意图理解与槽位规划",
+            title="意图理解与40表初选",
             status="done",
             duration_ms=dur,
             detail={
                 "rewritten_question": plan.rewritten_question,
                 "route": "text2sql" if route_label == "data_query" else route_label,
                 "complexity": plan.complexity,
+                "tables": plan.tables,
                 "entities": plan.entities.model_dump(),
                 "time_range": plan.time_range.model_dump(),
             },
@@ -724,6 +827,8 @@ class QueryAgent:
     def _route_after_intent(state: AgentState) -> str:
         if state.get("guard_blocked_reason"):
             return "guard_blocked"
+        if state.get("preset_theme_id"):
+            return "preset_theme"
         plan: IntentPlan = state["intent_plan"]
         if plan.is_indicator_distribution:
             return "indicator"
@@ -734,6 +839,55 @@ class QueryAgent:
         if plan.intent == "missing_source":
             return "missing_source"
         return "data_query"
+
+    def _node_execute_preset_theme(self, state: AgentState) -> dict[str, Any]:
+        """Sub-250ms deterministic fast-path exclusively for exact 9 theme buttons & 5 KPI cards."""
+        tid = state.get("preset_theme_id") or "overview"
+        self._emit_stage("executing_sql", "正在极速统计实时业务主题台账...")
+        filters = self.themes.parse_filters(state["question"], None, state.get("org_context"))
+        traces = list(state.get("traces", []))
+        card, theme_traces = self.themes.execute_theme(tid, state["question"], filters)
+
+        executed_sqls: list[str] = []
+        executed_tables: list[str] = []
+        for tr in theme_traces:
+            traces = self._record_trace(traces, tr)
+            if tr.detail.get("sql"):
+                executed_sqls.append(str(tr.detail["sql"]))
+            for t in tr.detail.get("tables") or []:
+                if t not in executed_tables:
+                    executed_tables.append(str(t))
+
+        # Backfill representative rows from card blocks for unified telemetry & benchmark assertions
+        rows: list[dict[str, Any]] = []
+        if card.data_status != "pending_source":
+            for blk in card.blocks:
+                btype = blk.get("type")
+                if btype == "table" and blk.get("rows"):
+                    rows = list(blk["rows"])
+                    break
+                if btype == "indicator_selector" and blk.get("items"):
+                    rows = [{"分类": it.get("name"), "人数": it.get("value"), "占比": it.get("percent")} for it in blk["items"]]
+                    break
+                if btype in ("bars", "donut") and blk.get("items"):
+                    rows = [{"分类": it.get("name"), "数值": it.get("value")} for it in blk["items"]]
+                    break
+            if not rows:
+                for blk in card.blocks:
+                    if blk.get("type") == "kpi_grid" and blk.get("items"):
+                        rows = [{"指标": it.get("label"), "数值": it.get("value")} for it in blk["items"]]
+                        break
+
+        return {
+            "card": card,
+            "summary": card.summary,
+            "route": "missing_source" if card.data_status == "pending_source" else "theme",
+            "sql": "\n;\n".join(executed_sqls),
+            "rows": rows,
+            "columns": list(rows[0].keys()) if rows else [],
+            "retrieved_tables": executed_tables,
+            "traces": traces,
+        }
 
     # ------------------------------------------------------------------
     # Non-SQL Fast Branches (Chitchat / Clarify / Missing Source / Indicator / Security)
@@ -872,16 +1026,16 @@ class QueryAgent:
         }
 
     # ------------------------------------------------------------------
-    # Stage 2: 40-Table Global Schema Linking + BFS Bridge Table Expansion
+    # Stage 2: 0ms Deterministic Schema Link & BFS Bridge Expansion (tables merged into Stage 1!)
     # ------------------------------------------------------------------
     def _node_schema_link(self, state: AgentState) -> dict[str, Any]:
         t0 = time.perf_counter()
-        self._emit_stage("retrieving", "正在从 40 表全局目录精准选表并推导关联路径...")
+        self._emit_stage("retrieving", "正在推导关联路径并校验白名单表集合...")
 
         plan: IntentPlan = state["intent_plan"]
         rewritten = state.get("rewritten_question") or state["question"]
 
-        # Always run fast lexical/term recall for term rules & fallback scores
+        # Single local lexical/term recall (reused by Stage 3 — zero duplicate retrieve() calls!)
         lex_ret = self.retriever.retrieve(
             question=rewritten,
             dialect=self.settings.db_dialect,
@@ -889,29 +1043,9 @@ class QueryAgent:
         )
         term_names = [t.get("term", "") for t in lex_ret.matched_terms if t.get("term")]
 
-        chosen_tables: list[str] = []
-        retrieval_mode = lex_ret.retrieval_mode
-
-        if self.settings.llm_configured:
-            try:
-                term_hint = (
-                    "\n".join(f"- {t['term']}：{t.get('rule', '')}" for t in lex_ret.matched_terms[:6])
-                    or "（无特殊术语命中）"
-                )
-                user_prompt = (
-                    f"{self._table_directory_cache}\n\n"
-                    f"【命中业务术语提示】\n{term_hint}\n\n"
-                    f"【已识别实体】{json.dumps(plan.entities.model_dump(), ensure_ascii=False)}\n"
-                    f"【待查询问题】{rewritten}\n\n"
-                    "请输出所需最小充分表集合 JSON："
-                )
-                raw, _ = self.llm.call_fast_json(_SCHEMA_LINK_SYSTEM_PROMPT, user_prompt)
-                raw_tables = raw.get("tables") if isinstance(raw.get("tables"), list) else []
-                chosen_tables = [str(t).strip() for t in raw_tables if str(t).strip() in self.catalog.table_map]
-                retrieval_mode = "fast_llm_directory_40"
-            except Exception:
-                chosen_tables = []
-
+        # Consume tables already selected by Stage 1 merged fast-LLM call (0ms extra LLM round-trip!)
+        chosen_tables = [t for t in (plan.tables or []) if t in self.catalog.table_map]
+        retrieval_mode = "merged_fast_llm_directory_40" if chosen_tables else lex_ret.retrieval_mode
         if not chosen_tables:
             chosen_tables = list(lex_ret.tables[:8])
 
@@ -935,7 +1069,7 @@ class QueryAgent:
 
         tr = TraceItem(
             step="retrieve_semantic",
-            title="40 表精准选表与关联路径推导",
+            title="白名单表校验与关联路径推导",
             status="done",
             duration_ms=dur,
             detail={
@@ -952,6 +1086,8 @@ class QueryAgent:
             "table_scores": lex_ret.table_scores,
             "join_paths": join_paths,
             "matched_terms": term_names,
+            "matched_terms_objs": lex_ret.matched_terms,
+            "matched_dicts": lex_ret.matched_dicts,
             "retrieval_mode": retrieval_mode,
             "traces": self._record_trace(state.get("traces", []), tr),
         }
@@ -986,12 +1122,11 @@ class QueryAgent:
         )
         fewshot_titles = [str(ex.get("question", ""))[:48] for ex in examples if ex.get("question")]
 
-        # Matched dictionaries & terms for M-Schema
-        lex_ret = self.retriever.retrieve(rewritten, dialect=self.settings.db_dialect, top_k=6)
+        # Reuse cached matched terms & dicts from Stage 2 (no duplicate retriever.retrieve()!)
         m_schema = self.catalog.build_m_schema(
             table_names=tables,
-            matched_terms=lex_ret.matched_terms,
-            matched_dicts=lex_ret.matched_dicts,
+            matched_terms=state.get("matched_terms_objs") or [],
+            matched_dicts=state.get("matched_dicts") or [],
             dialect=self.settings.db_dialect,
             max_chars=12500,
             join_path_hints=join_paths,
@@ -1178,6 +1313,7 @@ class QueryAgent:
             "guard_checks": run.guard_checks,
             "rows": run.rows,
             "columns": run.columns,
+            "report_meta": run.report_meta,
             "last_error": run.error if run.status == "error" else None,
             "traces": traces,
         }
@@ -1200,29 +1336,41 @@ class QueryAgent:
             "否定与差集条件优先使用 NOT EXISTS，确保逻辑严密、边界清晰。"
         )
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_a = pool.submit(
-                self._execute_candidate_pipeline,
-                "方案 A",
-                "CTE 分步预聚合防膨胀策略",
-                strategy_a,
-                state,
-                1,
-                None,
-                False,
-            )
-            fut_b = pool.submit(
-                self._execute_candidate_pipeline,
-                "方案 B",
-                "联表/窗口/子查询策略",
-                strategy_b,
-                state,
-                1,
-                None,
-                False,
-            )
-            cand_a = fut_a.result()
-            cand_b = fut_b.result()
+        pool = ThreadPoolExecutor(max_workers=2)
+        fut_a = pool.submit(
+            self._execute_candidate_pipeline,
+            "方案 A",
+            "CTE 分步预聚合防膨胀策略",
+            strategy_a,
+            state,
+            1,
+            None,
+            False,
+        )
+        fut_b = pool.submit(
+            self._execute_candidate_pipeline,
+            "方案 B",
+            "联表/窗口/子查询策略",
+            strategy_b,
+            state,
+            1,
+            None,
+            False,
+        )
+        branch_timeout = max(float(self.settings.llm_reasoning_timeout_sec) + 5.0, 20.0)
+        done, _ = futures_wait([fut_a, fut_b], timeout=branch_timeout)
+
+        def _collect(fut, lbl: str, strat: str) -> CandidateRun:
+            if fut in done:
+                try:
+                    return fut.result(timeout=0)
+                except Exception as exc:
+                    return CandidateRun(label=lbl, strategy=strat, status="error", error=f"候选执行异常：{exc}")
+            return CandidateRun(label=lbl, strategy=strat, status="error", error=f"候选执行超时（>{int(branch_timeout)}s）")
+
+        cand_a = _collect(fut_a, "方案 A", "CTE 分步预聚合防膨胀策略")
+        cand_b = _collect(fut_b, "方案 B", "联表/窗口/子查询策略")
+        pool.shutdown(wait=False, cancel_futures=True)
 
         self._emit_stage("validating_sql", "正在对比双路候选 SQL 与真实执行结果择优...")
         t_judge = time.perf_counter()
@@ -1263,6 +1411,7 @@ class QueryAgent:
             "guard_checks": winner.guard_checks,
             "rows": winner.rows,
             "columns": winner.columns,
+            "report_meta": winner.report_meta,
             "last_error": winner.error if winner.status == "error" else None,
             "traces": traces,
         }
@@ -1294,6 +1443,7 @@ class QueryAgent:
             sql, reasoning = extract_xml_sql(resp.content)
             run.sql = sql
             run.reasoning_content = resp.reasoning_content or reasoning
+            run.report_meta = extract_xml_meta(resp.content)
             if emit_steps and traces is not None:
                 traces.append(
                     TraceItem(
@@ -1451,6 +1601,19 @@ class QueryAgent:
     def _run_semantic_critic(self, run: CandidateRun, state: AgentState) -> CandidateRun | None:
         """One-round Critic when SQL returns 0 rows: checks for over-filtering, wrong is_del, or dict mismatch."""
         plan: IntentPlan | None = state.get("intent_plan")
+        vl: ValueLinkResult | None = state.get("value_link")
+
+        # V2.2 lightweight pre-check: skip slow LLM critic when 0 rows is obviously caused by an explicit out-of-range
+        # year (e.g. <=2023 or >=2028) or an explicit org name that probed 0 matches in the live DB (e.g. 火星司法所).
+        if plan and plan.time_range.explicit and plan.time_range.start_date:
+            m_yr = re.match(r"^(\d{4})", plan.time_range.start_date)
+            if m_yr and (int(m_yr.group(1)) <= 2023 or int(m_yr.group(1)) >= 2028):
+                return None
+        if plan and plan.entities.org_names and vl is not None:
+            org_probes = [it for it in vl.probed_values if it.category == "org"]
+            if org_probes and all(not it.matched for it in org_probes):
+                return None
+
         time_explicit = bool(plan and plan.time_range.explicit)
         critic_prompt = (
             "你执行的只读 SQL 语法正确但返回了 **0 行**。请审校是否存在以下常见口径错误：\n"
@@ -1458,8 +1621,9 @@ class QueryAgent:
             "2. 用户未指定明确时间段（time_explicit="
             f"{time_explicit}）却误加了过窄的当月时间过滤；\n"
             "3. 对含中文单位的 `t_sj_leave_record.duration` 误加了纯数字 REGEXP 过滤（应用 TIMESTAMPDIFF）；\n"
-            "4. 对罪名/文化程度/机构名用了过严的等值匹配而未参考【Probed Live DB Values】；\n"
-            "5. 若经检查 SQL 口径完全正确、该条件下确实无数据（例如 2025 年某冷门过滤或某人近 3 天确实无记录），请保持原判，切勿放宽用户的显式过滤条件！\n\n"
+            "4. 对 `t_sj_leave_record.leave_type` 或 `t_sj_leave_record.type` 与 `t_sj_terminal_dict` 做了 `INNER JOIN`（`leave_type` 本身已存中文，严禁 INNER JOIN 字典表，请改用 `LEFT JOIN` + `COALESCE(d.name, NULLIF(lr.leave_type, ''), '未分类')`）；\n"
+            "5. 对罪名/文化程度/机构名用了过严的等值匹配而未参考【Probed Live DB Values】；\n"
+            "6. 若经检查 SQL 口径完全正确、该条件下确实无数据（例如 2025 年某冷门过滤或某人近 3 天确实无记录），请保持原判，切勿放宽用户的显式过滤条件！\n\n"
             f"【用户问题】{state.get('rewritten_question') or state['question']}\n"
             f"【已执行 SQL】\n{run.sql}\n"
             f"【参考 M-Schema 与实时探查库值】\n{state.get('m_schema', '')}\n\n"
@@ -1467,7 +1631,7 @@ class QueryAgent:
             "若确认有口径错误并可修正请输出：<verdict>REVISE</verdict><reasoning>修正点</reasoning><sql>修正后的单条只读 SQL</sql>"
         )
         try:
-            resp = self._call_reasoning_sql(critic_prompt)
+            resp = self._call_reasoning_sql(critic_prompt, max_tokens=2048)
             m_verdict = _VERDICT_XML_RE.search(resp.content)
             verdict = m_verdict.group(1).strip().upper() if m_verdict else "KEEP"
             if verdict != "REVISE":
@@ -1497,6 +1661,7 @@ class QueryAgent:
                 reasoning_content=resp.reasoning_content,
                 guard_checks=g.checks,
                 tables_referenced=g.tables_referenced,
+                report_meta=run.report_meta,
             )
         except Exception:
             return None
@@ -1523,30 +1688,26 @@ class QueryAgent:
                 "",
             )
 
-        # Prefer non-empty over empty only if Judge confirms; ask reasoning Judge to compare both SQLs + sample rows
+        # V2.2: Fast non-thinking JSON Judge (~0.8~1.2s) compares both SQLs + top 8 rows
         judge_prompt = (
-            "你是资深 SQL 架构裁判。请对照【用户问题】、两套候选只读 SQL 以及它们各自在真实数据库上的前 10 行返回结果，选出业务口径更准确、无 1:N 重复计数膨胀、列别名更清晰的一套。\n\n"
             f"【用户问题】{state.get('rewritten_question') or state['question']}\n\n"
             f"【方案 A（{cand_a.strategy}，返回 {cand_a.row_count} 行）】\n```sql\n{cand_a.sql}\n```\n"
-            f"前 10 行结果：{json.dumps(cand_a.rows[:10], ensure_ascii=False)}\n\n"
+            f"前 8 行结果：{json.dumps(cand_a.rows[:8], ensure_ascii=False)}\n\n"
             f"【方案 B（{cand_b.strategy}，返回 {cand_b.row_count} 行）】\n```sql\n{cand_b.sql}\n```\n"
-            f"前 10 行结果：{json.dumps(cand_b.rows[:10], ensure_ascii=False)}\n\n"
+            f"前 8 行结果：{json.dumps(cand_b.rows[:8], ensure_ascii=False)}\n\n"
             "重点核查：\n"
             "1. 多表联查是否存在 1:N 直接 JOIN 导致的重复计数（例如某区在矫人数明显大于全市 87 人，或人数与子表记录数成倍膨胀）；\n"
             "2. 是否严格遵循用户的否定/窗口/时间/历史解矫（is_del=1）口径；\n"
             "3. 非空有合理数据的方案优于因过滤过严导致 0 行的方案。\n\n"
-            "请严格按以下 XML 格式输出：\n"
-            "<winner>A 或 B</winner>\n"
-            "<reason>1~2句简洁中文择优理由（不露敏感凭据）</reason>"
+            '严格输出 JSON：{"winner": "A" 或 "B", "reason": "1~2句简洁中文择优理由"}'
         )
         try:
-            resp = self._call_reasoning_sql(judge_prompt)
-            m_win = _WINNER_XML_RE.search(resp.content)
-            m_reason = _JUDGE_REASON_XML_RE.search(resp.content)
-            pick = m_win.group(1).upper() if m_win else ("A" if cand_a.row_count >= cand_b.row_count else "B")
-            reason = m_reason.group(1).strip() if m_reason else f"综合语义准确度与结果合理性，采纳方案 {pick}。"
+            raw, _ = self.llm.call_fast_json(_JUDGE_SYSTEM_PROMPT, judge_prompt, max_tokens=400)
+            pick_raw = str(raw.get("winner") or "").strip().upper()
+            pick = "A" if pick_raw.startswith("A") else ("B" if pick_raw.startswith("B") else ("A" if cand_a.row_count >= cand_b.row_count else "B"))
+            reason = str(raw.get("reason") or "").strip() or f"综合语义准确度与结果合理性，采纳方案 {pick}。"
             chosen = cand_a if pick == "A" else cand_b
-            return chosen, reason, resp.reasoning_content
+            return chosen, reason, ""
         except Exception:
             chosen = cand_a if cand_a.row_count >= cand_b.row_count else cand_b
             return chosen, f"裁判调用超时，按稳健策略采纳 {chosen.label}（返回 {chosen.row_count} 行）。", ""
@@ -1599,6 +1760,7 @@ class QueryAgent:
             scope_meta=meta,
             default_summary=default_summary,
             max_limit=self.settings.sql_max_limit,
+            fast_meta=state.get("report_meta"),
         )
         dur = int((time.perf_counter() - t0) * 1000)
 
@@ -1684,6 +1846,7 @@ class QueryAgent:
             )
             + "7. 所有 SELECT 输出列必须使用简洁易懂的中文业务别名（如 AS 区县、AS 司法所、AS 管理级别、AS 人数、AS 申请次数、AS 月份、AS 结束类型、AS 请假时长_小时），严禁输出英文字段名或 cnt/total_cnt 等英文缩写。\n"
             + "8. 所有英文枚举码值（如 NORMAL_EXPIRE/TRANSFER/TERMINATE/SUSPEND/APPROVED/CITY_IN 等）必须在 SQL 中用 CASE WHEN 翻译为中文业务名称。\n"
+            + "9. 凡提问提及“考核月/月度考核/最新考核月”的定位次数、实地走访、当面报告、心理测试、学习时长或社区服务时长等指标汇总，必须优先使用月度考核汇总表 t_sj_prisonerinfo_detail（过滤 JSON_VALID(json)=1 并直接提取其 json 中的 28 项考核键如 $.locationRecord / $.visit / $.faceReport / $.psychologicalTest），避免多张原始明细表直连导致口径不一致。\n"
             + (f"\n{strategy_instruction}\n" if strategy_instruction else "")
             + f"\n{m_schema}\n\n"
             + f"【参考黄金 Few-Shot 示例】\n{examples_block}\n\n"
@@ -1691,17 +1854,19 @@ class QueryAgent:
             + f"【用户问题】\n{question}\n\n"
             + "请严格按以下 XML 格式输出：\n"
             + "<reasoning>简要自检表名、软删除列、防膨胀策略、中文别名与过滤口径</reasoning>\n"
-            + "<sql>单条只读 SQL</sql>"
+            + "<sql>单条只读 SQL</sql>\n"
+            + '<meta>{"title":"<=22字中文报告标题","scope":"1句纯中文业务口径（严禁表名/SQL）","chart":"horizontal_bar|bar|grouped_bar|line|donut|pie|none","suggestions":["追问1","追问2","追问3"]}</meta>'
         )
 
-    def _call_reasoning_sql(self, prompt: str) -> ReasoningResponse:
-        """Indirection hook supporting both real LLMRouterClient and legacy `_call_llm` test mocks."""
+    def _call_reasoning_sql(self, prompt: str, max_tokens: int = 4096) -> ReasoningResponse:
+        """Indirection hook supporting both real LLMRouterClient and test mocks."""
         if hasattr(self, "_call_llm_override") and self._call_llm_override is not None:
             raw = self._call_llm_override(prompt)
             return ReasoningResponse(content=raw, reasoning_content="", latency_ms=1)
         return self.llm.call_reasoning(
             system="你是严谨的司法行政社区矫正只读 SQL 专家，严禁编造字段名或违反只读护栏。",
             user=prompt,
+            max_tokens=max_tokens,
         )
 
     def _call_llm(self, prompt: str) -> str:

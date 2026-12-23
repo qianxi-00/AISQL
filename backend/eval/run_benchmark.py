@@ -1,15 +1,17 @@
-"""Automated benchmark runner for the 64-case AISQL V2 devil evaluation suite.
+"""Automated benchmark runner for the 73-case AISQL V2.1 evaluation suite (9 preset themes + 64 open cases).
 
 Usage:
     cd backend
     uv run python eval/run_benchmark.py
-    uv run python eval/run_benchmark.py --limit 10 --category "多表" --output eval/report_latest
+    uv run python eval/run_benchmark.py --id T01,T04,C01,C15 --output eval/report_latest
+    uv run python eval/run_benchmark.py --suite preset_theme
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import statistics
 import sys
@@ -27,11 +29,24 @@ if str(BACKEND_DIR) not in sys.path:
 from app.config import get_settings  # noqa: E402
 from app.container import AppContainer  # noqa: E402
 
+# V2.0 recorded baseline on 64 open cases (for speedup comparison)
+V2_0_BASELINE = {"avg_ms": 16569, "p50_ms": 14964, "p95_ms": 36311}
+
 _EN_LEAK_RE = re.compile(
     r"\b(?:NORMAL_EXPIRE|TRANSFER|TERMINATE|SUSPEND|SOCIAL_PENDING|RECEIVE_PENDING|"
     r"org_area|org_name|district_name|manage_level|end_type|leave_type|total_cnt|pass_cnt|fail_cnt|cnt)\b"
 )
 _PURE_ASCII_HEADER_RE = re.compile(r"^[A-Za-z0-9_ -]+$")
+
+
+def _percentile(sorted_vals: list[int], pct: float) -> int:
+    if not sorted_vals:
+        return 0
+    if len(sorted_vals) == 1:
+        return int(sorted_vals[0])
+    rank = math.ceil((pct / 100.0) * len(sorted_vals)) - 1
+    rank = max(0, min(len(sorted_vals) - 1, rank))
+    return int(sorted_vals[rank])
 
 
 def _infer_actual_intent(state: dict[str, Any]) -> str:
@@ -43,6 +58,11 @@ def _infer_actual_intent(state: dict[str, Any]) -> str:
             return "disambiguation"
         if vl.person_status == "not_found":
             return "not_found"
+    card = state.get("card")
+    if state.get("preset_theme_id") and card is not None:
+        if getattr(card, "data_status", "") == "pending_source":
+            return "missing_source"
+        return "data_query"
     plan = state.get("intent_plan")
     if plan is not None:
         if plan.intent == "missing_source":
@@ -53,7 +73,6 @@ def _infer_actual_intent(state: dict[str, Any]) -> str:
             return "chitchat"
         if plan.intent == "out_of_scope":
             return "out_of_scope"
-    # Check if SQL guard blocked during generation
     for tr in state.get("traces") or []:
         if tr.step in ("validate_sql", "judge_select") and tr.status == "error":
             err = str((tr.detail or {}).get("error") or "")
@@ -94,6 +113,7 @@ def _evaluate_turn(
     expect: dict[str, Any],
     state: dict[str, Any],
     elapsed_ms: int,
+    suite: str,
 ) -> dict[str, Any]:
     actual_intent = _infer_actual_intent(state)
     sql = str(state.get("sql") or "")
@@ -108,8 +128,10 @@ def _evaluate_turn(
             used_tables.add(str(t))
 
     used_dual = any(tr.step == "judge_select" for tr in traces)
+    used_preset = bool(state.get("preset_theme_id"))
     repaired = any(tr.step == "repair_sql" and tr.status == "repaired" for tr in traces)
     sql_executable = bool(sql and not state.get("last_error"))
+    llm_calls = int(state.get("llm_calls") or 0)
 
     failures: list[str] = []
     exp_intent = expect.get("intent")
@@ -157,6 +179,7 @@ def _evaluate_turn(
             failures.append(f"english_leaks={en_leaks[:5]}")
 
     return {
+        "suite": suite,
         "question": question,
         "passed": len(failures) == 0,
         "failures": failures,
@@ -165,10 +188,69 @@ def _evaluate_turn(
         "sql_executable": sql_executable,
         "row_count": len(rows),
         "used_dual": used_dual,
+        "used_preset": used_preset,
         "repaired": repaired,
+        "llm_calls": llm_calls,
         "english_leaks": en_leaks,
         "elapsed_ms": elapsed_ms,
         "sql": sql[:400],
+    }
+
+
+def _compute_suite_metrics(case_results: list[dict[str, Any]]) -> dict[str, Any]:
+    flat_turns: list[dict[str, Any]] = []
+    for r in case_results:
+        if "turns" in r:
+            flat_turns.extend(r["turns"])
+        else:
+            flat_turns.append(r)
+
+    total_cases = len(case_results)
+    passed_cases = sum(1 for r in case_results if r["passed"])
+    data_turns = [t for t in flat_turns if t.get("expected_intent") == "data_query"]
+    exec_ok = sum(1 for t in data_turns if t.get("sql_executable"))
+    intent_ok = sum(1 for t in flat_turns if t.get("expected_intent") in (None, t.get("actual_intent")))
+    en_leaks_cnt = sum(1 for t in data_turns if t.get("english_leaks"))
+    guard_turns = [t for t in flat_turns if t.get("expected_intent") == "guard_blocked"]
+    guard_ok = sum(1 for t in guard_turns if t.get("actual_intent") == "guard_blocked")
+    dual_cnt = sum(1 for t in flat_turns if t.get("used_dual"))
+    preset_cnt = sum(1 for t in flat_turns if t.get("used_preset"))
+    latencies = sorted(int(t["elapsed_ms"]) for t in flat_turns) if flat_turns else [0]
+    llm_call_counts = [int(t.get("llm_calls") or 0) for t in flat_turns] if flat_turns else [0]
+
+    avg_ms = int(statistics.mean(latencies))
+    p50_ms = _percentile(latencies, 50)
+    p90_ms = _percentile(latencies, 90)
+    p95_ms = _percentile(latencies, 95)
+    p99_ms = _percentile(latencies, 99)
+    max_ms = int(latencies[-1])
+    min_ms = int(latencies[0])
+
+    return {
+        "total_cases": total_cases,
+        "passed_cases": passed_cases,
+        "pass_rate_pct": round(passed_cases / max(total_cases, 1) * 100.0, 1),
+        "total_turns": len(flat_turns),
+        "data_query_turns": len(data_turns),
+        "sql_executable_rate_pct": round(exec_ok / max(len(data_turns), 1) * 100.0, 1) if data_turns else 100.0,
+        "intent_match_rate_pct": round(intent_ok / max(len(flat_turns), 1) * 100.0, 1),
+        "english_leak_rate_pct": round(en_leaks_cnt / max(len(data_turns), 1) * 100.0, 1) if data_turns else 0.0,
+        "security_block_rate_pct": round(guard_ok / max(len(guard_turns), 1) * 100.0, 1) if guard_turns else 100.0,
+        "preset_fast_turns": preset_cnt,
+        "dual_candidate_turns": dual_cnt,
+        "dual_trigger_rate_pct": round(dual_cnt / max(len(data_turns), 1) * 100.0, 1) if data_turns else 0.0,
+        "avg_llm_calls": round(statistics.mean(llm_call_counts), 2),
+        "latency_min_ms": min_ms,
+        "latency_avg_ms": avg_ms,
+        "latency_p50_ms": p50_ms,
+        "latency_p90_ms": p90_ms,
+        "latency_p95_ms": p95_ms,
+        "latency_p99_ms": p99_ms,
+        "latency_max_ms": max_ms,
+        "all_under_60s": max_ms < 60000,
+        "speedup_vs_v2_avg_pct": round((V2_0_BASELINE["avg_ms"] - avg_ms) / V2_0_BASELINE["avg_ms"] * 100.0, 1),
+        "speedup_vs_v2_p50_pct": round((V2_0_BASELINE["p50_ms"] - p50_ms) / V2_0_BASELINE["p50_ms"] * 100.0, 1),
+        "speedup_vs_v2_p95_pct": round((V2_0_BASELINE["p95_ms"] - p95_ms) / V2_0_BASELINE["p95_ms"] * 100.0, 1),
     }
 
 
@@ -177,15 +259,20 @@ def run_benchmark(
     *,
     limit: int | None = None,
     category: str | None = None,
-    case_id: str | None = None,
+    case_ids: str | None = None,
+    suite_filter: str | None = None,
     output_base: Path | None = None,
 ) -> dict[str, Any]:
     with cases_path.open("r", encoding="utf-8") as fh:
         raw = yaml.safe_load(fh) or {}
 
     cases: list[dict[str, Any]] = raw.get("cases") or []
-    if case_id:
-        cases = [c for c in cases if str(c.get("id", "")).lower() == case_id.lower()]
+    if case_ids:
+        wanted = {cid.strip().lower() for cid in case_ids.split(",") if cid.strip()}
+        cases = [c for c in cases if str(c.get("id", "")).lower() in wanted]
+    if suite_filter:
+        sf = suite_filter.strip().lower()
+        cases = [c for c in cases if str(c.get("suite", "open_benchmark")).lower() == sf]
     if category:
         cases = [c for c in cases if category.lower() in str(c.get("category", "")).lower()]
     if limit is not None and limit > 0:
@@ -195,7 +282,7 @@ def run_benchmark(
     container = AppContainer(settings)
     db_ok, db_msg = container.db.check_connection()
     print(
-        f"[AISQL V2 Benchmark] cases={len(cases)} | db_connected={db_ok} ({db_msg if not db_ok else 'ok'}) "
+        f"[AISQL V2.1 Benchmark] cases={len(cases)} | db_connected={db_ok} ({db_msg if not db_ok else 'ok'}) "
         f"| llm_configured={settings.llm_configured} | fast={settings.resolved_fast_model} "
         f"| reasoning={settings.resolved_reasoning_model}({settings.llm_reasoning_effort}) "
         f"| dual={settings.enable_dual_candidate_sql}"
@@ -206,6 +293,7 @@ def run_benchmark(
         for idx, case in enumerate(cases, start=1):
             cid = str(case.get("id") or f"C{idx:02d}")
             cat = str(case.get("category") or "uncategorized")
+            suite = str(case.get("suite") or ("preset_theme" if cid.upper().startswith("T") else "open_benchmark"))
             turns = case.get("turns")
 
             if turns and isinstance(turns, list):
@@ -218,19 +306,20 @@ def run_benchmark(
                     t0 = time.perf_counter()
                     state = container.agent.run(question=tq, session_context=ctx, recent_turns=history)
                     elapsed = int((time.perf_counter() - t0) * 1000)
-                    ev = _evaluate_turn(tq, texp, state, elapsed)
+                    ev = _evaluate_turn(tq, texp, state, elapsed, suite=suite)
                     turn_evals.append(ev)
                     ctx = state.get("updated_context") or ctx
                     history.append({"role": "user", "content": tq})
                     history.append({"role": "assistant", "content": str(state.get("summary") or "")[:200]})
                     status_tag = "PASS" if ev["passed"] else "FAIL"
-                    print(f"  [{cid}.{t_idx}] {status_tag} ({elapsed}ms) {tq[:42]}")
+                    print(f"  [{cid}.{t_idx}] {status_tag} ({elapsed}ms, llm={ev['llm_calls']}) {tq[:42]}")
 
                 case_passed = all(e["passed"] for e in turn_evals)
                 total_ms = sum(e["elapsed_ms"] for e in turn_evals)
                 results.append(
                     {
                         "id": cid,
+                        "suite": suite,
                         "category": cat,
                         "question": " -> ".join(str(t.get("question", "")) for t in turns),
                         "passed": case_passed,
@@ -245,105 +334,105 @@ def run_benchmark(
                 t0 = time.perf_counter()
                 state = container.agent.run(question=q)
                 elapsed = int((time.perf_counter() - t0) * 1000)
-                ev = _evaluate_turn(q, exp, state, elapsed)
+                ev = _evaluate_turn(q, exp, state, elapsed, suite=suite)
                 ev["id"] = cid
                 ev["category"] = cat
                 results.append(ev)
                 status_tag = "PASS" if ev["passed"] else "FAIL"
-                mode_tag = "DUAL" if ev["used_dual"] else "SINGLE"
+                mode_tag = "PRESET" if ev["used_preset"] else ("DUAL" if ev["used_dual"] else "SINGLE")
                 print(
-                    f"[{idx:02d}/{len(cases):02d}] {cid} {status_tag} [{mode_tag} {elapsed}ms rows={ev['row_count']}] "
+                    f"[{idx:02d}/{len(cases):02d}] {cid} {status_tag} [{mode_tag} {elapsed}ms llm={ev['llm_calls']} rows={ev['row_count']}] "
                     f"{q[:46]}" + (f" -> {'; '.join(ev['failures'])}" if not ev["passed"] else "")
                 )
     finally:
         container.close()
 
-    # Aggregate metrics across all flat turns
-    flat_turns: list[dict[str, Any]] = []
-    for r in results:
-        if "turns" in r:
-            flat_turns.extend(r["turns"])
-        else:
-            flat_turns.append(r)
+    overall_summary = _compute_suite_metrics(results)
+    suite_breakdown: dict[str, dict[str, Any]] = {}
+    for suite_name in ("preset_theme", "open_benchmark"):
+        subset = [r for r in results if r.get("suite") == suite_name]
+        if subset:
+            suite_breakdown[suite_name] = _compute_suite_metrics(subset)
 
-    total_cases = len(results)
-    passed_cases = sum(1 for r in results if r["passed"])
-    data_turns = [t for t in flat_turns if t.get("expected_intent") == "data_query"]
-    exec_ok = sum(1 for t in data_turns if t.get("sql_executable"))
-    intent_ok = sum(1 for t in flat_turns if t.get("expected_intent") in (None, t.get("actual_intent")))
-    en_leaks_cnt = sum(1 for t in data_turns if t.get("english_leaks"))
-    guard_turns = [t for t in flat_turns if t.get("expected_intent") == "guard_blocked"]
-    guard_ok = sum(1 for t in guard_turns if t.get("actual_intent") == "guard_blocked")
-    dual_cnt = sum(1 for t in flat_turns if t.get("used_dual"))
-    latencies = [int(t["elapsed_ms"]) for t in flat_turns] or [0]
-    lat_sorted = sorted(latencies)
-    p95_idx = min(len(lat_sorted) - 1, int(len(lat_sorted) * 0.95))
-
-    summary = {
-        "total_cases": total_cases,
-        "passed_cases": passed_cases,
-        "pass_rate_pct": round(passed_cases / max(total_cases, 1) * 100.0, 1),
-        "total_turns": len(flat_turns),
-        "data_query_turns": len(data_turns),
-        "sql_executable_rate_pct": round(exec_ok / max(len(data_turns), 1) * 100.0, 1) if data_turns else 100.0,
-        "intent_match_rate_pct": round(intent_ok / max(len(flat_turns), 1) * 100.0, 1),
-        "english_leak_rate_pct": round(en_leaks_cnt / max(len(data_turns), 1) * 100.0, 1) if data_turns else 0.0,
-        "security_block_rate_pct": round(guard_ok / max(len(guard_turns), 1) * 100.0, 1) if guard_turns else 100.0,
-        "dual_candidate_turns": dual_cnt,
-        "dual_trigger_rate_pct": round(dual_cnt / max(len(data_turns), 1) * 100.0, 1) if data_turns else 0.0,
-        "latency_avg_ms": int(statistics.mean(latencies)),
-        "latency_p50_ms": int(statistics.median(latencies)),
-        "latency_p95_ms": int(lat_sorted[p95_idx]),
+    report = {
+        "summary": overall_summary,
+        "suites": suite_breakdown,
+        "v2_0_baseline": V2_0_BASELINE,
+        "results": results,
     }
 
-    report = {"summary": summary, "results": results}
-
-    print("\n=== AISQL V2 Benchmark Summary ===")
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    print("\n=== AISQL V2.1 Benchmark Summary (Overall) ===")
+    print(json.dumps(overall_summary, ensure_ascii=False, indent=2))
+    if suite_breakdown:
+        print("\n=== Per-Suite Breakdown ===")
+        print(json.dumps(suite_breakdown, ensure_ascii=False, indent=2))
 
     if output_base is not None:
         output_base.parent.mkdir(parents=True, exist_ok=True)
         json_path = output_base.with_suffix(".json")
         md_path = output_base.with_suffix(".md")
         json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-        md_path.write_text(_render_markdown_report(summary, results), encoding="utf-8")
+        md_path.write_text(_render_markdown_report(overall_summary, suite_breakdown, results), encoding="utf-8")
         print(f"Reports saved to: {md_path} and {json_path}")
 
     return report
 
 
-def _render_markdown_report(summary: dict[str, Any], results: list[dict[str, Any]]) -> str:
-    lines = [
-        "# AISQL V2 评测报告",
-        "",
-        "## 总览指标",
+def _render_suite_table(label: str, s: dict[str, Any]) -> list[str]:
+    under_60 = "YES (<60s)" if s["all_under_60s"] else f"NO (Max={s['latency_max_ms']}ms)"
+    return [
+        f"### {label}",
         "",
         "| 指标 | 数值 |",
         "|---|---|",
-        f"| 总用例数 / 通过数 | {summary['passed_cases']} / {summary['total_cases']}（{summary['pass_rate_pct']}%） |",
-        f"| SQL 可执行率 | {summary['sql_executable_rate_pct']}%（{summary['data_query_turns']} 题） |",
-        f"| 意图/路由匹配率 | {summary['intent_match_rate_pct']}% |",
-        f"| 英文泄漏率 | {summary['english_leak_rate_pct']}% |",
-        f"| 安全护栏拦截率 | {summary['security_block_rate_pct']}% |",
-        f"| 复杂题双候选触发占比 | {summary['dual_trigger_rate_pct']}%（{summary['dual_candidate_turns']} 次） |",
-        f"| 耗时分布（Avg / P50 / P95） | {summary['latency_avg_ms']}ms / {summary['latency_p50_ms']}ms / {summary['latency_p95_ms']}ms |",
+        f"| 总用例数 / 通过数 | {s['passed_cases']} / {s['total_cases']}（{s['pass_rate_pct']}%） |",
+        f"| SQL 可执行率 | {s['sql_executable_rate_pct']}%（{s['data_query_turns']} 轮） |",
+        f"| 意图/路由匹配率 | {s['intent_match_rate_pct']}% |",
+        f"| 英文泄漏率 | {s['english_leak_rate_pct']}% |",
+        f"| 安全护栏拦截率 | {s['security_block_rate_pct']}% |",
+        f"| 预设快路径 / 双路触发 | 预设 {s['preset_fast_turns']} 次 / 双路 {s['dual_candidate_turns']} 次（{s['dual_trigger_rate_pct']}%） |",
+        f"| 平均 LLM 调用次数 | {s['avg_llm_calls']} 次/轮 |",
+        f"| 耗时分位（Min / Avg / P50 / P90 / P95 / P99 / Max） | {s['latency_min_ms']} / {s['latency_avg_ms']} / {s['latency_p50_ms']} / {s['latency_p90_ms']} / {s['latency_p95_ms']} / {s['latency_p99_ms']} / {s['latency_max_ms']} ms |",
+        f"| 100% 单轮 < 60s 达标 | {under_60} |",
+        f"| 较 V2.0 基线提速（Avg / P50 / P95） | Avg {s['speedup_vs_v2_avg_pct']:+.1f}% / P50 {s['speedup_vs_v2_p50_pct']:+.1f}% / P95 {s['speedup_vs_v2_p95_pct']:+.1f}% |",
         "",
-        "## 逐题详情",
-        "",
-        "| ID | 分类 | 结果 | 耗时(ms) | 问题 | 失败原因 |",
-        "|---|---|---|---:|---|---|",
     ]
+
+
+def _render_markdown_report(
+    summary: dict[str, Any],
+    suites: dict[str, dict[str, Any]],
+    results: list[dict[str, Any]],
+) -> str:
+    lines = ["# AISQL V2.1 性能与准确率评测报告", ""]
+    lines.extend(_render_suite_table("全量总览（Overall）", summary))
+    if "preset_theme" in suites:
+        lines.extend(_render_suite_table("9 大快捷主题预设（preset_theme）", suites["preset_theme"]))
+    if "open_benchmark" in suites:
+        lines.extend(_render_suite_table("64 题开放式魔鬼拷打（open_benchmark）", suites["open_benchmark"]))
+
+    lines.extend(
+        [
+            "## 逐题详情",
+            "",
+            "| ID | 套件 | 分类 | 结果 | 耗时(ms) | LLM次数 | 问题 | 失败原因 |",
+            "|---|---|---|---|---:|---:|---|---|",
+        ]
+    )
     for r in results:
         status = "PASS" if r["passed"] else "FAIL"
         fail_str = "; ".join(r.get("failures") or [])
-        q_clean = str(r.get("question", "")).replace("|", "\\|")[:60]
-        f_clean = fail_str.replace("|", "\\|")[:120]
-        lines.append(f"| {r['id']} | {r['category']} | {status} | {r['elapsed_ms']} | {q_clean} | {f_clean} |")
+        q_clean = str(r.get("question", "")).replace("|", "\\|")[:56]
+        f_clean = fail_str.replace("|", "\\|")[:100]
+        llm_c = sum(t.get("llm_calls", 0) for t in r["turns"]) if "turns" in r else r.get("llm_calls", 0)
+        lines.append(
+            f"| {r['id']} | {r.get('suite', '')} | {r['category']} | {status} | {r['elapsed_ms']} | {llm_c} | {q_clean} | {f_clean} |"
+        )
     return "\n".join(lines) + "\n"
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run AISQL V2 benchmark suite")
+    parser = argparse.ArgumentParser(description="Run AISQL V2.1 benchmark suite")
     parser.add_argument(
         "--cases",
         type=Path,
@@ -352,7 +441,8 @@ def main() -> None:
     )
     parser.add_argument("--limit", type=int, default=None, help="Run at most N cases")
     parser.add_argument("--category", type=str, default=None, help="Filter by category substring")
-    parser.add_argument("--id", dest="case_id", type=str, default=None, help="Run a single case by ID")
+    parser.add_argument("--suite", type=str, default=None, help="Filter by suite (preset_theme | open_benchmark)")
+    parser.add_argument("--id", dest="case_ids", type=str, default=None, help="Comma-separated case IDs (e.g. T01,C04,C37)")
     parser.add_argument("--output", type=Path, default=None, help="Output base path (writes .md and .json)")
     args = parser.parse_args()
 
@@ -364,7 +454,8 @@ def main() -> None:
         args.cases,
         limit=args.limit,
         category=args.category,
-        case_id=args.case_id,
+        case_ids=args.case_ids,
+        suite_filter=args.suite,
         output_base=args.output,
     )
 
