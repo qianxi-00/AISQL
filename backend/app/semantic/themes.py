@@ -5,6 +5,7 @@ from __future__ import annotations
 import calendar
 import datetime as dt
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -94,20 +95,65 @@ def extract_district(text: str) -> str | None:
     return None
 
 
+_CN_DIGIT_MAP = {
+    "零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+
+_DATE_RANGE_RE = re.compile(
+    r"(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s*(?:至|到|~|-)\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2})"
+)
+_YEAR_MONTH_RE = re.compile(r"(20\d{2})\s*[年\-/]\s*(\d{1,2})\s*月?")
+_REL_TIME_RE = re.compile(
+    r"(?:近|最近|过去|前)\s*(\d+|[一二两三四五六七八九十]+)\s*(?:个)?\s*(天|日|周|星期|月|年)"
+)
+_STATIC_TIME_RE = re.compile(
+    r"历史累计|历史上|历史|历年|本季度|本季|这个月|上个月|这一周|上一周|"
+    r"今天|今日|当天|昨天|昨日|前天|本周|这周|上周|本月|当月|上月|今年|本年|最近|近期"
+)
+
+
+def _parse_cn_number(raw: str) -> int | None:
+    s = raw.strip()
+    if not s:
+        return None
+    if s.isdigit():
+        val = int(s)
+        return val if val > 0 else None
+    if s == "十":
+        return 10
+    if "十" in s:
+        parts = s.split("十", 1)
+        tens = _CN_DIGIT_MAP.get(parts[0], 1) if parts[0] else 1
+        ones = _CN_DIGIT_MAP.get(parts[1], 0) if parts[1] else 0
+        val = tens * 10 + ones
+        return val if val > 0 else None
+    if len(s) == 1 and s in _CN_DIGIT_MAP:
+        val = _CN_DIGIT_MAP[s]
+        return val if val > 0 else None
+    return None
+
+
+def strip_time_expressions(text: str) -> str:
+    """Remove recognized relative/absolute Chinese time phrases so they never pollute entity extraction."""
+    s = _DATE_RANGE_RE.sub(" ", text)
+    s = _YEAR_MONTH_RE.sub(" ", s)
+    s = _REL_TIME_RE.sub(" ", s)
+    s = _STATIC_TIME_RE.sub(" ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def extract_time_range(text: str, anchor_date: dt.date) -> tuple[str | None, str | None, str] | None:
-    """Parse Chinese time expressions relative to anchor_date."""
-    # Explicit YYYY-MM-DD ~ YYYY-MM-DD
-    m_range = re.search(
-        r"(\d{4}[-/]\d{1,2}[-/]\d{1,2})\s*(?:至|到|~|-)\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2})",
-        text,
-    )
+    """Parse relative and absolute Chinese time expressions anchored at anchor_date."""
+    # 1. Explicit YYYY-MM-DD ~ YYYY-MM-DD
+    m_range = _DATE_RANGE_RE.search(text)
     if m_range:
         s = _norm_date(m_range.group(1))
         e = _norm_date(m_range.group(2))
         return s, e, f"{s} 至 {e}"
 
-    # Explicit YYYY年MM月 or YYYY-MM
-    m_ym = re.search(r"(20\d{2})\s*[年\-/]\s*(\d{1,2})\s*月?", text)
+    # 2. Explicit YYYY年MM月 or YYYY-MM
+    m_ym = _YEAR_MONTH_RE.search(text)
     if m_ym:
         y, mo = int(m_ym.group(1)), int(m_ym.group(2))
         if 1 <= mo <= 12:
@@ -116,27 +162,61 @@ def extract_time_range(text: str, anchor_date: dt.date) -> tuple[str | None, str
             e = f"{y:04d}-{mo:02d}-{last_day:02d}"
             return s, e, f"{y}年{mo:02d}月"
 
-    if "本月" in text or "当月" in text or "这个月" in text:
+    # 3. Universal relative window: (近|最近|过去|前) + N + (天|日|周|星期|月|年)
+    m_rel = _REL_TIME_RE.search(text)
+    if m_rel:
+        n = _parse_cn_number(m_rel.group(1))
+        unit = m_rel.group(2)
+        if n is not None:
+            if unit in ("天", "日"):
+                # Inclusive N-day window ending on anchor_date (e.g. 近3天 -> anchor-2 .. anchor)
+                s = (anchor_date - dt.timedelta(days=max(n - 1, 0))).strftime("%Y-%m-%d")
+            elif unit in ("周", "星期"):
+                s = (anchor_date - dt.timedelta(days=max(n * 7 - 1, 0))).strftime("%Y-%m-%d")
+            elif unit == "月":
+                s = (anchor_date - dt.timedelta(days=n * 30)).strftime("%Y-%m-%d")
+            else:  # 年
+                s = (anchor_date - dt.timedelta(days=n * 365)).strftime("%Y-%m-%d")
+            e = anchor_date.strftime("%Y-%m-%d")
+            return s, e, f"{s} 至 {e}"
+
+    # 4. Single-day & calendar windows
+    if any(k in text for k in ("今天", "今日", "当天")):
+        d = anchor_date.strftime("%Y-%m-%d")
+        return d, d, f"{d} 至 {d}"
+
+    if any(k in text for k in ("昨天", "昨日")):
+        d = (anchor_date - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+        return d, d, f"{d} 至 {d}"
+
+    if "前天" in text:
+        d = (anchor_date - dt.timedelta(days=2)).strftime("%Y-%m-%d")
+        return d, d, f"{d} 至 {d}"
+
+    if any(k in text for k in ("本周", "这周", "这一周")):
+        s = (anchor_date - dt.timedelta(days=anchor_date.weekday())).strftime("%Y-%m-%d")
+        e = anchor_date.strftime("%Y-%m-%d")
+        return s, e, f"{s} 至 {e}"
+
+    if any(k in text for k in ("上周", "上一周")):
+        this_mon = anchor_date - dt.timedelta(days=anchor_date.weekday())
+        prev_mon = this_mon - dt.timedelta(days=7)
+        prev_sun = this_mon - dt.timedelta(days=1)
+        s = prev_mon.strftime("%Y-%m-%d")
+        e = prev_sun.strftime("%Y-%m-%d")
+        return s, e, f"{s} 至 {e}"
+
+    if any(k in text for k in ("本月", "当月", "这个月")):
         s = anchor_date.replace(day=1).strftime("%Y-%m-%d")
         e = anchor_date.strftime("%Y-%m-%d")
         return s, e, f"{s} 至 {e}"
 
-    if "上月" in text or "上个月" in text:
+    if any(k in text for k in ("上月", "上个月")):
         first_this = anchor_date.replace(day=1)
         last_prev = first_this - dt.timedelta(days=1)
         first_prev = last_prev.replace(day=1)
         s = first_prev.strftime("%Y-%m-%d")
         e = last_prev.strftime("%Y-%m-%d")
-        return s, e, f"{s} 至 {e}"
-
-    if "近一个月" in text or "近30天" in text or "最近一个月" in text or "近一月" in text:
-        s = (anchor_date - dt.timedelta(days=30)).strftime("%Y-%m-%d")
-        e = anchor_date.strftime("%Y-%m-%d")
-        return s, e, f"{s} 至 {e}"
-
-    if "近7天" in text or "近一周" in text or "本周" in text:
-        s = (anchor_date - dt.timedelta(days=7)).strftime("%Y-%m-%d")
-        e = anchor_date.strftime("%Y-%m-%d")
         return s, e, f"{s} 至 {e}"
 
     if "本季度" in text or "本季" in text:
@@ -165,36 +245,48 @@ _PERSON_BAD_SUBSTRINGS = (
     "全市", "各区", "全区", "本市", "广州", "区局", "司法所",
     "统计", "对比", "数量", "人数", "占比", "排名", "概况", "概览", "汇总", "趋势", "分布",
     "预警", "异常", "明细", "全部", "所有", "哪些", "多少", "什么", "超过", "以上", "以下",
-    "本月", "上月", "本季", "季度", "今年", "近一个", "近30", "近7", "最近",
+    "本月", "上月", "本季", "季度", "今年", "本周", "上周", "今天", "昨天", "前天", "最近", "近期",
     "日常", "监管", "矫正", "在矫", "解矫", "评估", "指标", "方案", "定位", "打卡",
     "请假", "外出", "收解矫", "执行地", "人员", "对象", "公益", "教育", "谈话", "走访",
     "汇报", "心理", "电话", "外呼", "抽查", "罪名", "缓刑", "管制", "假释", "风险",
+    "怎么样", "如何", "正常吗", "有没有", "是否", "情况",
 )
 
 _PERSON_SCOPED_RE = re.compile(
-    r"^(?:请帮我|帮我|请问|请)?"
-    r"(?:查询|查一下|查看|看看|查(?!无))?"
-    r"\s*([\u4e00-\u9fffA-Za-z0-9]{1,12}?)\s*"
-    r"(?:的)?"
-    r"(?:近一个月|近30天|近一月|近7天|近一周|最近一个月|最近|本月|上月|今年)?"
-    r"(?:的)?"
-    r"(?:日常定位|定位情况|定位明细|定位记录|定位|打卡明细|打卡记录|打卡|矫正方案|个人档案|档案)"
+    r"^(?:请帮我|帮我|请问|请)?\s*"
+    r"(?:查询|查一下|查看|看看|查(?!无))?\s*"
+    r"([\u4e00-\u9fffA-Za-z0-9]{1,12}?)\s*"
+    r"(?:的)?\s*"
+    r"(?:有没有|有无|是否)?\s*"
+    r"(?:日常定位|定位情况|定位明细|定位记录|定位|"
+    r"打卡情况|打卡明细|打卡记录|打卡|"
+    r"缺卡|越界|超时|矫正方案|个人档案|档案|"
+    r"请假记录|请假情况|请假|月度考核|考核情况|谈话记录|走访记录|汇报记录|方案|"
+    r"情况|怎么样|如何|正常吗)"
 )
 
+_AGGREGATE_SKIP_KEYWORDS = ("统计", "对比", "排名", "占比", "趋势", "各区", "全市", "概况", "概览", "汇总")
 
-def extract_person(text: str) -> tuple[str | None, str | None]:
-    """Extract prisoner code (SQJZRYBH) or personal name (supports 1-12 char test/real names)."""
-    cleaned = text.strip()
+
+def extract_person(
+    text: str,
+    known_names: list[str] | None = None,
+) -> tuple[str | None, str | None]:
+    """Extract prisoner code or personal name (strips time phrases first, tolerates spaces, optional DB name lookup)."""
+    raw = text.strip()
     # 1. Explicit prisoner code e.g. 编号 44010620260001
     m_code = re.search(
         r"(?:编号|人员编号|SQJZRYBH)\s*[:：]?\s*([A-Za-z0-9_-]{6,32})",
-        cleaned,
+        raw,
         flags=re.IGNORECASE,
     )
     if m_code:
         return None, m_code.group(1)
 
-    # 2. Explicit labeled name (requires explicit separator 为/是/叫/:/： so phrases like "人员数量对比" never match)
+    # 2. Strip time expressions first so "近3天" / "昨天" / "近一个月" NEVER leak into the extracted name!
+    cleaned = strip_time_expressions(raw)
+
+    # 3. Explicit labeled name (requires explicit separator 为/是/叫/:/：)
     m_label = re.search(
         r"(?:姓名|矫正对象|人员姓名)\s*(?:为|是|叫|:|：)\s*([\u4e00-\u9fffA-Za-z0-9]{1,12})",
         cleaned,
@@ -204,16 +296,22 @@ def extract_person(text: str) -> tuple[str | None, str | None]:
         if _is_valid_person_candidate(cand):
             return cand, None
 
-    # 3. Person-scoped location / plan / profile query
-    # Skip clearly aggregate/analytical prompts before trying subject extraction
-    if any(kw in cleaned for kw in ("统计", "对比", "排名", "占比", "趋势", "各区", "全市", "概况", "概览", "汇总")):
+    # 4. Skip clearly aggregate/citywide analytical prompts
+    if any(kw in raw for kw in _AGGREGATE_SKIP_KEYWORDS):
         return None, None
 
+    # 5. Person-scoped regex (works with or without spaces, time-before or time-after)
     m_scoped = _PERSON_SCOPED_RE.match(cleaned)
     if m_scoped:
         cand = m_scoped.group(1).strip()
         if _is_valid_person_candidate(cand):
             return cand, None
+
+    # 6. Fallback: match against lightweight cached known DB names (len >= 2, longest first)
+    if known_names:
+        for nm in known_names:
+            if len(nm) >= 2 and nm in cleaned and _is_valid_person_candidate(nm):
+                return nm, None
 
     return None, None
 
@@ -249,6 +347,7 @@ class ThemeExecutor:
     """Executes verified SQL queries for structured themes, overview KPIs, and indicators."""
 
     DEFAULT_DATA_AS_OF = "2026-12-22"
+    CACHE_TTL_SEC = 300.0
 
     def __init__(
         self,
@@ -260,6 +359,9 @@ class ThemeExecutor:
         self.db = db
         self.guard = guard
         self._cached_data_as_of: str | None = None
+        self._data_as_of_ts: float = 0.0
+        self._known_names_cache: list[str] = []
+        self._known_names_ts: float = 0.0
 
     def _fmt_name(self, name: str | None) -> str:
         if self.db.settings.mask_pii:
@@ -272,8 +374,9 @@ class ThemeExecutor:
         return str(code).strip() if code else ""
 
     def get_data_as_of(self) -> str:
-        """Query latest date in t_sj_localinfo_check or fallback to verified baseline."""
-        if self._cached_data_as_of:
+        """Query latest date in t_sj_localinfo_check with 5-minute TTL cache."""
+        now = time.monotonic()
+        if self._cached_data_as_of and (now - self._data_as_of_ts) < self.CACHE_TTL_SEC:
             return self._cached_data_as_of
         if not self.db.settings.db_configured:
             return self.DEFAULT_DATA_AS_OF
@@ -284,10 +387,35 @@ class ThemeExecutor:
             max_d = res.rows[0].get("max_d") if res.rows else None
             if max_d:
                 self._cached_data_as_of = str(max_d)[:10]
+                self._data_as_of_ts = now
                 return self._cached_data_as_of
         except Exception:
             pass
-        return self.DEFAULT_DATA_AS_OF
+        return self._cached_data_as_of or self.DEFAULT_DATA_AS_OF
+
+    def _get_known_names(self) -> list[str]:
+        """Lightweight 5-minute TTL cache of real_name values to assist colloquial person recognition."""
+        now = time.monotonic()
+        if self._known_names_ts > 0 and (now - self._known_names_ts) < self.CACHE_TTL_SEC:
+            return self._known_names_cache
+        if not self.db.settings.db_configured:
+            return []
+        try:
+            res = self._run_guarded(
+                "SELECT DISTINCT real_name FROM t_sj_prisonerinfo "
+                "WHERE real_name IS NOT NULL AND TRIM(real_name) <> '' LIMIT 500"
+            )
+            names = [
+                str(r["real_name"]).strip()
+                for r in res.rows
+                if r.get("real_name") and len(str(r["real_name"]).strip()) >= 2
+            ]
+            names.sort(key=len, reverse=True)
+            self._known_names_cache = names
+            self._known_names_ts = now
+            return names
+        except Exception:
+            return self._known_names_cache
 
     def _anchor_date(self) -> dt.date:
         as_of = self.get_data_as_of()
@@ -359,8 +487,10 @@ class ThemeExecutor:
             end_date = anchor.strftime("%Y-%m-%d")
             time_label = f"{start_date} 至 {end_date}"
 
-        # Person resolution
-        person_name, person_code = extract_person(question)
+        # Person resolution (first strip time expressions + regex; fallback to cached known DB names)
+        person_name, person_code = extract_person(question, known_names=None)
+        if not person_name and not person_code:
+            person_name, person_code = extract_person(question, known_names=self._get_known_names())
         if not person_name and not person_code and any(
             kw in question for kw in ("他", "她", "该人", "这个人", "本人")
         ):
@@ -1358,7 +1488,13 @@ class ThemeExecutor:
             traces=traces,
             title=f"按姓名检索矫正对象（{self._fmt_name(person_name)}）",
         )
-        return res.rows
+        rows = res.rows
+        # Prefer exact name matches whenever present so fuzzy suffix records don't pollute disambiguation
+        if person_name:
+            exact_rows = [r for r in rows if str(r.get("real_name") or "").strip() == person_name]
+            if exact_rows:
+                return exact_rows
+        return rows
 
     def _theme_location_person(self, filters: QueryFilters, traces: list[TraceItem]) -> ResultCardPayload:
         target_display = filters.person_code or filters.person_name or ""
@@ -1433,8 +1569,9 @@ class ThemeExecutor:
             title="查询个人每日定位打卡汇总",
         )
 
-        # If date window had 0 rows, query latest 15 days for that person so user still sees actual status
+        # If requested date window had 0 rows, query latest 15 days and explicitly disclose the fallback!
         rows_raw = r_days.rows
+        used_fallback_recent = False
         if not rows_raw:
             r_latest = self._run_guarded(
                 """
@@ -1456,6 +1593,7 @@ class ThemeExecutor:
                 title="查询个人最近 15 天定位打卡记录",
             )
             rows_raw = r_latest.rows
+            used_fallback_recent = True
 
         total_days = len(rows_raw)
         full_days = sum(1 for r in rows_raw if int(r.get("submit") or 0) == 1)
@@ -1482,10 +1620,34 @@ class ThemeExecutor:
                 }
             )
 
-        summary = (
-            f"对象 {disp_nm}（{disp_bh} · {district}/{office}）统计周期内共检索到 {total_days} 天定位汇总："
-            f"全达标 {full_days} 天、缺卡 {missing_days} 天、超时 {overtime_days} 天、市越界 {out_city_days} 天。"
-        )
+        fallback_notice: str | None = None
+        if used_fallback_recent:
+            if total_days > 0:
+                newest_d = str(rows_raw[0].get("check_date") or "")[:10]
+                oldest_d = str(rows_raw[-1].get("check_date") or "")[:10]
+                fallback_notice = (
+                    f"指定周期（{filters.time_label}）内无定位打卡记录，以下展示该对象最近有记录的 {total_days} 天"
+                    f"（{oldest_d} 至 {newest_d}）。"
+                )
+                summary = (
+                    f"对象 {disp_nm}（{disp_bh} · {district}/{office}）在指定周期（{filters.time_label}）内无定位打卡记录；"
+                    f"以下展示其最近有记录的 {total_days} 天（{oldest_d} 至 {newest_d}）："
+                    f"全达标 {full_days} 天、缺卡 {missing_days} 天、超时 {overtime_days} 天、市越界 {out_city_days} 天。"
+                )
+                table_title = f"个人最近有记录的 {total_days} 天定位打卡明细"
+            else:
+                fallback_notice = f"指定周期（{filters.time_label}）及历史台账中均未检索到该对象的定位打卡记录。"
+                summary = (
+                    f"对象 {disp_nm}（{disp_bh} · {district}/{office}）在指定周期（{filters.time_label}）"
+                    "及历史定位台账中均暂无打卡记录。"
+                )
+                table_title = "个人每日定位打卡明细"
+        else:
+            summary = (
+                f"对象 {disp_nm}（{disp_bh} · {district}/{office}）统计周期（{filters.time_label}）内共检索到 {total_days} 天定位汇总："
+                f"全达标 {full_days} 天、缺卡 {missing_days} 天、超时 {overtime_days} 天、市越界 {out_city_days} 天。"
+            )
+            table_title = f"个人每日定位打卡明细（{filters.time_label}）"
 
         blocks: list[dict[str, Any]] = [
             {
@@ -1501,7 +1663,7 @@ class ThemeExecutor:
             },
             {
                 "type": "table",
-                "title": "个人每日定位打卡明细",
+                "title": table_title,
                 "columns": [
                     {"key": "check_date", "label": "日期", "align": "left"},
                     {"key": "slots", "label": "三时段提交(早/中/晚)", "align": "center"},
@@ -1518,6 +1680,7 @@ class ThemeExecutor:
             summary=summary,
             meta=[f"{district} · {office}", filters.time_label, "个人定位打卡台账"],
             data_status="live",
+            notice=fallback_notice,
             blocks=blocks,
             suggestions=["本月定位预警概况和各区定位明细", "查询该对象的矫正方案"],
         )
