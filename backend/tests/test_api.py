@@ -700,6 +700,142 @@ def test_wave5_strict_llm_routing_and_full_chinese_localization(tmp_path: Path) 
             assert route_tr["detail"]["theme_id"] == expected_tid
 
 
+def test_wave6_universal_time_person_extraction_and_no_citywide_fallback(tmp_path: Path) -> None:
+    """Verify #69 root-cause fixes: relative time parsing, time-stripped person extraction with spaces, explicit fallback notice, and personal non-location routing to text2sql."""
+    import datetime as dt
+    from app.agent.graph import _has_unknown_residual_entity
+    from app.semantic.themes import extract_person, extract_time_range, strip_time_expressions
+
+    anchor = dt.date(2026, 12, 22)
+
+    # 1. Universal Chinese relative/single-day time parsing
+    assert extract_time_range("张三近3天打卡情况", anchor) == ("2026-12-20", "2026-12-22", "2026-12-20 至 2026-12-22")
+    assert extract_time_range("鲁唐翠近三天打卡情况怎么样", anchor) == ("2026-12-20", "2026-12-22", "2026-12-20 至 2026-12-22")
+    assert extract_time_range("昨天鲁唐翠有没有缺卡", anchor) == ("2026-12-21", "2026-12-21", "2026-12-21 至 2026-12-21")
+    assert extract_time_range("前天定位异常", anchor) == ("2026-12-20", "2026-12-20", "2026-12-20 至 2026-12-20")
+    assert extract_time_range("今天在矫人数", anchor) == ("2026-12-22", "2026-12-22", "2026-12-22 至 2026-12-22")
+    assert extract_time_range("近两周打卡记录", anchor) == ("2026-12-09", "2026-12-22", "2026-12-09 至 2026-12-22")
+    assert extract_time_range("近3个月请假", anchor) == ("2026-09-23", "2026-12-22", "2026-09-23 至 2026-12-22")
+    assert "近3天" not in strip_time_expressions("鲁唐翠近3天打卡情况怎么样")
+
+    # 2. Robust person extraction (no time leakage, tolerates spaces, time-before or time-after)
+    assert extract_person("张三近3天打卡情况") == ("张三", None)
+    assert extract_person("鲁唐翠近3天打卡情况怎么样") == ("鲁唐翠", None)
+    assert extract_person("鲁唐翠 近3天打卡情况怎么样") == ("鲁唐翠", None)
+    assert extract_person("查询 鲁唐翠 定位") == ("鲁唐翠", None)
+    assert extract_person("昨天鲁唐翠打卡情况") == ("鲁唐翠", None)
+    assert extract_person("最近3天鲁唐翠有没有缺卡") == ("鲁唐翠", None)
+    assert extract_person("鲁唐翠最近请假记录") == ("鲁唐翠", None)
+    assert extract_person("鲁唐翠的月度考核情况") == ("鲁唐翠", None)
+    assert extract_person("鲁唐翠怎么回事", known_names=["鲁唐翠"]) == ("鲁唐翠", None)
+
+    # 3. Unknown residual entity detector prevents citywide theme hijacking
+    assert _has_unknown_residual_entity("天河区本月在矫概况") is False
+    assert _has_unknown_residual_entity("那日常监管情况呢") is False
+    assert _has_unknown_residual_entity("查看当前在矫概览") is False
+    assert _has_unknown_residual_entity("某个未知姓名 定位情况") is True
+
+    # 4. End-to-end SSE verification with mocked DB + LLM
+    settings = _make_settings(tmp_path, debug_trace=True, db_configured=True)
+    settings.llm_api_key = "test-mock-key-wave6"
+    app = create_app(settings)
+    with TestClient(app) as client:
+        container = app.state.container
+        captured_prompts: list[str] = []
+
+        def fake_llm(prompt: str) -> str:
+            captured_prompts.append(prompt)
+            return (
+                "<reasoning>查询个人请假记录</reasoning>"
+                "<sql>SELECT lr.leave_type AS 请假类型, lr.duration AS 时长 "
+                "FROM t_sj_leave_record lr INNER JOIN t_sj_prisonerinfo p ON lr.prisoner_id = p.id "
+                "WHERE lr.`delete` = 0 AND p.real_name = '鲁唐翠' LIMIT 10</sql>"
+            )
+
+        def fake_execute(sql: str, params: dict[str, Any] | None = None, timeout_sec: int | None = None):
+            p = params or {}
+            if "MAX(time)" in sql:
+                return QueryExecutionResult(["max_d"], [{"max_d": "2026-12-22"}], 1, 1)
+            if "DISTINCT real_name" in sql:
+                return QueryExecutionResult(["real_name"], [{"real_name": "鲁唐翠"}], 1, 1)
+            if "FROM t_sj_prisonerinfo" in sql and p.get("exact_name") == "张三":
+                return QueryExecutionResult(["id"], [], 0, 1)
+            if "FROM t_sj_prisonerinfo" in sql and p.get("exact_name") == "鲁唐翠":
+                # Include both exact and fuzzy suffix row to verify exact-match priority!
+                return QueryExecutionResult(
+                    ["id", "SQJZRYBH", "real_name", "is_del", "correction_status", "district_name", "office_name"],
+                    [
+                        {
+                            "id": 201,
+                            "SQJZRYBH": "44010620260201",
+                            "real_name": "鲁唐翠",
+                            "is_del": 0,
+                            "correction_status": "11",
+                            "district_name": "天河区",
+                            "office_name": "林和司法所",
+                        },
+                        {
+                            "id": 202,
+                            "SQJZRYBH": "44010620260202",
+                            "real_name": "鲁唐翠测试",
+                            "is_del": 0,
+                            "correction_status": "11",
+                            "district_name": "天河区",
+                            "office_name": "林和司法所",
+                        },
+                    ],
+                    2,
+                    1,
+                )
+            if "FROM t_sj_localinfo_check" in sql and p.get("pid") == 201 and "start_date" in p:
+                # Simulate 0 rows in requested 3-day window to verify explicit fallback disclosure
+                return QueryExecutionResult(["check_date"], [], 0, 1)
+            if "FROM t_sj_localinfo_check" in sql and p.get("pid") == 201:
+                return QueryExecutionResult(
+                    ["check_date", "submit", "out_time", "out_city", "index_0_submit", "index_1_submit", "index_2_submit"],
+                    [
+                        {"check_date": "2026-12-18", "submit": 1, "out_time": 0, "out_city": 0, "index_0_submit": 1, "index_1_submit": 1, "index_2_submit": 1},
+                        {"check_date": "2026-12-17", "submit": 0, "out_time": 0, "out_city": 0, "index_0_submit": 1, "index_1_submit": 0, "index_2_submit": 0},
+                    ],
+                    2,
+                    1,
+                )
+            if "t_sj_leave_record" in sql:
+                return QueryExecutionResult(["请假类型", "时长"], [{"请假类型": "普通外出", "时长": "24小时"}], 1, 1)
+            return QueryExecutionResult([], [], 0, 1)
+
+        container.agent._call_llm = fake_llm  # type: ignore[method-assign]
+        container.db.execute_readonly = fake_execute  # type: ignore[method-assign]
+
+        # Case A: "张三近3天打卡情况" -> exact person_name="张三", 3-day window, explicit not_found
+        r_a = client.post("/api/v1/chat/stream", json={"question": "张三近3天打卡情况", "debug_trace": True})
+        ev_a = _parse_sse(r_a.text)
+        card_a = next(e["card"] for e in ev_a if e["type"] == "card")
+        assert card_a["title"] == "未检索到矫正对象「张三」"
+        assert "2026-12-20 至 2026-12-22" in card_a["meta"]
+
+        # Case B & C: "鲁唐翠近3天打卡情况怎么样" & "鲁唐翠 近3天打卡情况怎么样" -> exact person match (no fuzzy pollution),
+        # never falls back to citywide, and explicitly discloses fallback to recent 2 days!
+        for q in ("鲁唐翠近3天打卡情况怎么样", "鲁唐翠 近3天打卡情况怎么样"):
+            r_b = client.post("/api/v1/chat/stream", json={"question": q, "debug_trace": True})
+            ev_b = _parse_sse(r_b.text)
+            card_b = next(e["card"] for e in ev_b if e["type"] == "card")
+            assert "鲁唐翠" in card_b["title"]
+            assert "2026-12-20 至 2026-12-22" in card_b["meta"]
+            assert "无定位打卡记录" in (card_b.get("notice") or "")
+            assert "2026-12-17 至 2026-12-18" in (card_b.get("notice") or "")
+
+        # Case D: "鲁唐翠最近请假记录" -> personal non-location query routes to text2sql with anchor_date & person_name in prompt
+        r_d = client.post("/api/v1/chat/stream", json={"question": "鲁唐翠最近请假记录", "debug_trace": True})
+        ev_d = _parse_sse(r_d.text)
+        route_d = next(e for e in ev_d if e["type"] == "trace" and e["step"] == "route")
+        assert route_d["detail"]["route"] == "text2sql"
+        assert captured_prompts
+        assert "2026-12-22" in captured_prompts[-1]
+        assert "鲁唐翠" in captured_prompts[-1]
+
+
+
     # 3. Q1~Q5 all route to text2sql, while preset indicator prompt stays theme(indicator)
     app = create_app(_make_settings(tmp_path, debug_trace=True))
     with TestClient(app) as client:

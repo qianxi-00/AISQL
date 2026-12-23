@@ -15,7 +15,7 @@ from app.db.guard import GuardResult, SqlGuard, strip_sql_fences
 from app.schemas import OrgContext, ResultCardPayload, TraceItem
 from app.semantic.loader import SemanticCatalog
 from app.semantic.retriever import SemanticRetriever
-from app.semantic.themes import QueryFilters, ThemeExecutor
+from app.semantic.themes import GZ_DISTRICTS, QueryFilters, ThemeExecutor, strip_time_expressions
 
 StageCallback = Callable[[str, str], None]
 TraceCallback = Callable[[TraceItem], None]
@@ -102,6 +102,49 @@ _OPEN_ANALYSIS_RE = re.compile(
     r"超过|小于|大于|平均|合计|历史|变化|任务|申请|不同|各自|top|sql",
     flags=re.IGNORECASE,
 )
+
+_THEME_PHRASE_TOKENS = sorted(
+    [
+        "收解矫与执行地变更", "危险性评估指标", "矫正类别分布", "危险性评估", "执行地变更",
+        "日常监管", "定位与预警", "定位预警", "调查评估", "审前调查", "委托来源",
+        "矫正方案", "帮扶方案", "方案详情", "指标分布", "三级指标", "人员画像",
+        "在矫概览", "在矫概况", "在矫人数", "在矫排名", "新增在矫", "增加来源",
+        "各区在矫", "在管概况", "在管人数", "在册人数", "在矫情况", "在矫统计",
+        "公益活动", "社区服务", "集中教育", "电话报告", "实地走访", "个别谈话",
+        "当面报告", "罪名分布", "风险等级", "评估报告", "收解矫", "迁入迁出",
+        "减少原因", "人员减少", "终止矫正", "定位", "预警", "打卡", "缺卡", "越界",
+        "超时", "基站", "请假", "外呼", "解矫", "移出", "缓刑", "管制", "假释", "高风险",
+    ],
+    key=len,
+    reverse=True,
+)
+
+_FILLER_TOKENS = sorted(
+    [
+        "请帮我", "帮我", "请问", "查一下", "查询", "查看", "看看", "怎么样", "正常吗",
+        "有没有", "当前", "现在", "一下", "情况", "如何", "什么", "全市", "广州市",
+        "广州", "各区", "那", "的", "呢", "吗", "吧", "呀", "啊", "和", "与", "及", "、",
+    ],
+    key=len,
+    reverse=True,
+)
+
+
+def _has_unknown_residual_entity(question: str) -> bool:
+    """Detect residual unknown entities (e.g. missed person name) so citywide themes never hijack entity queries."""
+    s = strip_time_expressions(question)
+    for d in GZ_DISTRICTS:
+        s = s.replace(d, " ").replace(d[:-1], " ")
+    for tok in _THEME_PHRASE_TOKENS:
+        s = s.replace(tok, " ")
+    for tok in _FILLER_TOKENS:
+        s = s.replace(tok, " ")
+    residual = re.sub(r"[\s，,。\.？?！!：:；;（）()\[\]“”\"'·\-_/]+", "", s)
+    return len(residual) >= 2
+
+
+_PERSON_LOCATION_HINTS = ("定位", "打卡", "缺卡", "越界", "超时", "基站")
+_PERSON_PLAN_HINTS = ("矫正方案", "帮扶方案", "方案")
 
 _HAS_CHINESE_RE = re.compile(r"[\u4e00-\u9fff]")
 
@@ -719,17 +762,25 @@ class QueryAgent:
             route = "theme"
             theme_id = theme_labels[q_stripped]
         elif has_person and not _TABLE_LITERAL_RE.search(q):
-            # 2. Explicit person-scoped lookup (disambiguation / not_found protection)
-            route = "theme"
-            theme_id = "plan" if any(k in q for k in ("方案", "帮扶")) else "location"
+            # 2. Explicit person-scoped lookup: only route to personal theme when asking about location/check-in or plan
+            if any(k in q for k in _PERSON_PLAN_HINTS):
+                route = "theme"
+                theme_id = "plan"
+            elif any(k in q for k in _PERSON_LOCATION_HINTS):
+                route = "theme"
+                theme_id = "location"
+            else:
+                # Other personal dimensions (e.g. 鲁唐翠最近请假记录 / 月度考核) -> hand to Text-to-SQL!
+                route = "text2sql"
         elif self.settings.llm_configured:
-            # When real LLM is configured: strictly narrow theme route to short direct theme/follow-up only
+            # When real LLM is configured: strictly narrow theme route to short direct theme/follow-up with NO residual unknown entities
             classified = self._classify_theme(rewritten)
             is_short_direct_theme = (
                 classified is not None
                 and len(q_stripped) <= 18
                 and not _TABLE_LITERAL_RE.search(q)
                 and not _OPEN_ANALYSIS_RE.search(q_stripped)
+                and not _has_unknown_residual_entity(q_stripped)
             )
             if is_short_direct_theme:
                 route = "theme"
@@ -883,6 +934,7 @@ class QueryAgent:
             question=state.get("rewritten_question") or state["question"],
             m_schema=state.get("m_schema", ""),
             examples=state.get("examples", []),
+            filters=state.get("filters"),
         )
         try:
             raw = self._call_llm(prompt)
@@ -1174,11 +1226,27 @@ class QueryAgent:
         question: str,
         m_schema: str,
         examples: list[dict[str, Any]],
+        filters: QueryFilters | None = None,
     ) -> str:
         ex_parts: list[str] = []
         for idx, ex in enumerate(examples[:3], start=1):
             ex_parts.append(f"示例 {idx}：{ex.get('question', '')}\n```sql\n{ex.get('sql', '').strip()}\n```")
         examples_block = "\n\n".join(ex_parts) if ex_parts else "（无额外示例）"
+
+        anchor_date = self.themes.get_data_as_of()
+        ctx_lines = [f"- 当前数据基准日期（今天）：{anchor_date}（计算相对日期如“近3天/昨天/本月”请严格以此日期为基准，勿依赖数据库系统时钟 CURDATE()）"]
+        if filters is not None:
+            if filters.start_date and filters.end_date:
+                ctx_lines.append(f"- 已解析时间区间：{filters.start_date} 至 {filters.end_date}")
+            elif filters.time_label:
+                ctx_lines.append(f"- 已解析时间口径：{filters.time_label}")
+            if filters.org_name:
+                ctx_lines.append(f"- 已解析区县范围：{filters.org_name}")
+            if filters.person_name:
+                ctx_lines.append(f"- 已解析对象姓名：{filters.person_name}（请按 t_sj_prisonerinfo.real_name 关联过滤）")
+            if filters.person_code:
+                ctx_lines.append(f"- 已解析对象编号：{filters.person_code}（请按 t_sj_prisonerinfo.SQJZRYBH 精确过滤）")
+        ctx_block = "\n".join(ctx_lines)
 
         return (
             f"你是广州社区矫正智能问数 SQL 专家，目标数据库方言为 `{self.settings.db_dialect}`。\n"
@@ -1197,6 +1265,7 @@ class QueryAgent:
             + "8. 请先在 <reasoning> 标签内完成自检（确认表名、软删除列、关联键、中文别名与过滤口径），再在 <sql> 标签内给出最终 SQL。\n\n"
             f"{m_schema}\n\n"
             f"【参考 Few-Shot 示例】\n{examples_block}\n\n"
+            f"【当前数据基准日期与已解析条件】\n{ctx_block}\n\n"
             f"【用户问题】\n{question}\n\n"
             "请严格按以下格式输出：\n"
             "<reasoning>自检步骤</reasoning>\n"
