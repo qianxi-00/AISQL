@@ -417,18 +417,17 @@ def test_open_text2sql_self_repair_and_echarts_recommendation(tmp_path: Path) ->
         container = app.state.container
         reasoning_calls = {"count": 0}
 
-        def fake_fast_json(system: str, user: str):
+        def fake_fast_json(system: str, user: str, max_tokens: int = 900):
             if "意图理解" in system:
                 return {
                     "intent": "data_query",
                     "rewritten_question": "按月统计近6个月月度考核达标率",
                     "complexity": "simple",
+                    "tables": ["t_sj_prisonerinfo_detail"],
                     "entities": {"person_names": [], "person_codes": [], "org_names": [], "dict_keywords": []},
                     "time_range": {"explicit": False, "label": "近6个月", "is_all_time": False},
                     "is_indicator_distribution": False,
                 }, 5
-            if "选表器" in system:
-                return {"tables": ["t_sj_prisonerinfo_detail"], "reason": "月度考核表"}, 4
             return {
                 "title": "近6个月月度考核达标趋势",
                 "scope_note": "统计近6个月社区矫正对象月度考核人数变化。",
@@ -438,7 +437,7 @@ def test_open_text2sql_self_repair_and_echarts_recommendation(tmp_path: Path) ->
                 "suggestions": ["查看各区达标率对比", "查看平均学习时长趋势", "查看未达标人员主要失分项"],
             }, 6
 
-        def fake_reasoning(system: str, user: str) -> ReasoningResponse:
+        def fake_reasoning(system: str, user: str, max_tokens: int = 2048) -> ReasoningResponse:
             reasoning_calls["count"] += 1
             if reasoning_calls["count"] == 1:
                 return ReasoningResponse(
@@ -597,20 +596,19 @@ def test_wave5_strict_llm_routing_and_full_chinese_localization(tmp_path: Path) 
     with TestClient(app) as client:
         container = app.state.container
 
-        def fake_fast_json(system: str, user: str):
+        def fake_fast_json(system: str, user: str, max_tokens: int = 900):
             if "意图理解" in system:
                 is_ind = "指标分布" in user or "文化程度的数量和占比" in user
                 return {
                     "intent": "data_query",
                     "rewritten_question": user.split("【本轮用户提问】")[-1].strip(),
                     "complexity": "simple",
+                    "tables": ["t_sj_prisonerinfo"],
                     "entities": {"person_names": [], "person_codes": [], "org_names": [], "dict_keywords": []},
                     "time_range": {"explicit": False, "label": "历史累计", "is_all_time": True},
                     "is_indicator_distribution": is_ind,
                     "indicator_code": "ind_02" if is_ind else None,
                 }, 4
-            if "选表器" in system:
-                return {"tables": ["t_sj_prisonerinfo"], "reason": "主档表"}, 3
             return {
                 "title": "历史解除矫正原因分布",
                 "scope_note": "统计全市历史上已期满、移出及终止矫正对象分布。",
@@ -620,7 +618,7 @@ def test_wave5_strict_llm_routing_and_full_chinese_localization(tmp_path: Path) 
                 "suggestions": ["查看各区解矫人数对比", "查看执行地变更类型分布", "查看当前在矫人数排名"],
             }, 5
 
-        def fake_reasoning(system: str, user: str) -> ReasoningResponse:
+        def fake_reasoning(system: str, user: str, max_tokens: int = 2048) -> ReasoningResponse:
             return ReasoningResponse(
                 content=(
                     "<reasoning>测试生成查询</reasoning>"
@@ -651,7 +649,7 @@ def test_wave5_strict_llm_routing_and_full_chinese_localization(tmp_path: Path) 
 
         for q in (
             "按罪名统计当前在矫人数排名前 8 的罪名及各自人数",
-            "本月在矫概况和各区在矫排名",
+            "本月天河区在矫概况和各司法所排名",
             "查询历史上状态变更申请中移出、中止、终止各自的数量对比",
         ):
             r = client.post("/api/v1/chat/stream", json={"question": q, "debug_trace": True})
@@ -664,6 +662,15 @@ def test_wave5_strict_llm_routing_and_full_chinese_localization(tmp_path: Path) 
             assert tbl_blk["rows"][1]["end_type"] == "执行地变更移出"
             assert tbl_blk["rows"][2]["end_type"] == "终止矫正"
             assert "正常期满解矫" in card["summary"]
+
+        # Exact preset prompt hits fast-path without invoking LLM
+        r_preset = client.post("/api/v1/chat/stream", json={"question": "本月在矫概况和各区在矫排名", "debug_trace": True})
+        assert r_preset.status_code == 200
+        ev_preset = _parse_sse(r_preset.text)
+        assert any(
+            e["type"] == "trace" and e["step"] == "complete_question" and e["detail"].get("theme_id") == "overview"
+            for e in ev_preset
+        )
 
         # Indicator distribution still renders indicator_selector dropdown!
         r_ind = client.post(
@@ -713,7 +720,7 @@ def test_wave6_universal_time_person_extraction_and_no_citywide_fallback(tmp_pat
         container = app.state.container
         captured_prompts: list[str] = []
 
-        def fake_fast_json(system: str, user: str):
+        def fake_fast_json(system: str, user: str, max_tokens: int = 900):
             if "意图理解" in system:
                 q_line = user.split("【本轮用户提问】")[-1].strip()
                 nm, _ = extract_person(q_line)
@@ -721,12 +728,11 @@ def test_wave6_universal_time_person_extraction_and_no_citywide_fallback(tmp_pat
                     "intent": "data_query",
                     "rewritten_question": q_line,
                     "complexity": "simple",
+                    "tables": ["t_sj_prisonerinfo", "t_sj_localinfo_check", "t_sj_leave_record"],
                     "entities": {"person_names": [nm] if nm else [], "person_codes": [], "org_names": [], "dict_keywords": []},
                     "time_range": {"explicit": False, "label": "全部可用周期", "is_all_time": False},
                     "is_indicator_distribution": False,
                 }, 3
-            if "选表器" in system:
-                return {"tables": ["t_sj_prisonerinfo", "t_sj_localinfo_check", "t_sj_leave_record"], "reason": "个人记录"}, 3
             return {
                 "title": "个人记录查询结果",
                 "scope_note": "基于实时业务数据统计该矫正对象记录。",
@@ -736,7 +742,7 @@ def test_wave6_universal_time_person_extraction_and_no_citywide_fallback(tmp_pat
                 "suggestions": ["查看该对象近期请假记录"],
             }, 3
 
-        def fake_reasoning(system: str, user: str) -> ReasoningResponse:
+        def fake_reasoning(system: str, user: str, max_tokens: int = 2048) -> ReasoningResponse:
             captured_prompts.append(user)
             return ReasoningResponse(
                 content=(

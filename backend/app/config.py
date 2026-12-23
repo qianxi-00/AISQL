@@ -56,12 +56,12 @@ class Settings(BaseSettings):
     llm_fast_model: str = Field(default="", alias="LLM_FAST_MODEL")
     llm_reasoning_model: str = Field(default="", alias="LLM_REASONING_MODEL")
     llm_reasoning_effort: Literal["low", "medium", "high", "max"] = Field(
-        default="high", alias="LLM_REASONING_EFFORT"
+        default="low", alias="LLM_REASONING_EFFORT"
     )
-    llm_timeout_sec: float = Field(default=45.0, ge=5.0, le=180.0, alias="LLM_TIMEOUT_SEC")
-    llm_fast_timeout_sec: float = Field(default=30.0, ge=5.0, le=180.0, alias="LLM_FAST_TIMEOUT_SEC")
+    llm_timeout_sec: float = Field(default=40.0, ge=5.0, le=180.0, alias="LLM_TIMEOUT_SEC")
+    llm_fast_timeout_sec: float = Field(default=20.0, ge=5.0, le=180.0, alias="LLM_FAST_TIMEOUT_SEC")
     llm_reasoning_timeout_sec: float = Field(
-        default=90.0, ge=10.0, le=300.0, alias="LLM_REASONING_TIMEOUT_SEC"
+        default=40.0, ge=10.0, le=300.0, alias="LLM_REASONING_TIMEOUT_SEC"
     )
     enable_dual_candidate_sql: bool = Field(default=True, alias="ENABLE_DUAL_CANDIDATE_SQL")
 
