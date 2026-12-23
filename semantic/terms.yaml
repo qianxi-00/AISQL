@@ -1,81 +1,163 @@
-# 社区矫正业务术语与同义词映射（供语义检索与口径对齐）
+# 社区矫正业务术语、口语俗称与同义词映射词典（V2 扩充版）
+# 供意图理解、Value Linking 与语义检索使用，保持与既有 loader/retriever 结构的完全兼容
 
 terms:
   - term: "在矫人数"
-    synonyms: ["在矫", "在管", "在册", "当前在矫", "在矫对象", "社区矫正对象", "社矫人员"]
+    synonyms: ["在矫", "在管", "在册", "当前在矫", "正在矫正", "在矫对象", "社区矫正对象", "社矫人员", "社矫对象", "服刑人员", "在监外人员", "管着多少人", "社娇对象", "社矫人数"]
     tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo"]
-    rule: "当前在矫口径：t_sj_prisonerinfo.is_del = 0 AND correction_status = '11'。"
+    rule: "当前在矫口径：t_sj_prisonerinfo.is_del = 0 AND correction_status = '11'。严禁查询误导表 t_sj_servesentenceuser（实为消息阅读表）。"
 
-  - term: "解矫与减少"
-    synonyms: ["解矫", "解除矫正", "期满", "正常期满", "移出", "终止矫正", "人员减少", "迁出"]
-    tables: ["t_sj_prisonerinfo", "t_sj_status_change_apply"]
-    rule: "已解矫/移出/终止必须查 t_sj_prisonerinfo.is_del = 1，按 end_type（NORMAL_EXPIRE/TRANSFER/TERMINATE）区分，切勿误加 is_del = 0。"
+  - term: "解矫与人员减少"
+    synonyms: ["解矫", "解除矫正", "期满", "正常期满", "到期", "刑满", "释放", "销户", "移出", "转走", "迁出", "终止矫正", "收监", "人员减少", "历史解矫", "不再在矫"]
+    tables: ["t_sj_prisonerinfo", "t_sj_status_change_apply", "t_sj_prisoner_status_event"]
+    rule: "已解矫/期满/移出/终止必须查 t_sj_prisonerinfo.is_del = 1，按 end_type 映射为中文（NORMAL_EXPIRE=正常期满解矫、TRANSFER=移出、TERMINATE=终止矫正），切勿误加 is_del = 0。"
 
   - term: "执行地变更"
-    synonyms: ["执行地", "变更执行地", "跨省变更", "市内变更", "市外变更", "区内转所", "迁入迁出"]
+    synonyms: ["执行地", "变更执行地", "换居住地", "跨省变更", "市内变更", "市外变更", "省内跨市", "区内转所", "迁入迁出", "转所", "迁居", "跨省迁出"]
     tables: ["t_sj_terminal_superviseplace_change", "t_sj_status_change_apply"]
-    rule: "执行地变更查 t_sj_terminal_superviseplace_change（del = 0），按 change_scope（CITY_IN/PROVINCE_OUT/CITY_OUT/CITY_IN_DISTRICT）统计。"
+    rule: "执行地变更查 t_sj_terminal_superviseplace_change（del = 0），change_scope 映射中文（CITY_IN=市内变更、CITY_IN_DISTRICT=区内变更、CITY_OUT=省内跨市、PROVINCE_OUT=跨省变更）。"
+
+  - term: "中止矫正"
+    synonyms: ["中止", "中止矫正", "暂停矫正", "中止期", "恢复矫正", "暂缓执行"]
+    tables: ["t_sj_suspension_period", "t_sj_status_change_apply"]
+    rule: "中止期记录查 t_sj_suspension_period；状态变更申请中 apply_type = 'SUSPEND' 代表中止矫正。"
 
   - term: "矫正类别"
-    synonyms: ["缓刑", "管制", "假释", "暂予监外执行", "监外执行", "刑种", "类别分布"]
+    synonyms: ["缓刑", "管制", "假释", "暂予监外执行", "监外执行", "保外就医", "刑种", "类别分布", "判缓刑", "被判缓刑"]
     tables: ["t_sj_prisonerinfo"]
     dicts: ["JZLB"]
-    rule: "jzlb 存在编码与中文混存，须 CASE 归一化：('01','1','管制')->'管制'、('02','2','缓刑')->'缓刑'、('03','3','假释')->'假释'、('04','4','暂予监外执行')->'暂予监外执行'。"
+    rule: "t_sj_prisonerinfo.jzlb 同列混存编码与中文，必须 CASE 归一化：('01','1','管制')->'管制'、('02','2','缓刑')->'缓刑'、('03','3','假释')->'假释'、('04','4','暂予监外执行')->'暂予监外执行'。"
 
   - term: "管理级别"
-    synonyms: ["普通管理", "重点管理", "严格管理", "特殊管理", "分级管理"]
+    synonyms: ["普通管理", "普管", "重点管理", "严格管理", "严管", "特殊管理", "特管", "宽松管理", "宽管", "分级管理", "管理等级"]
     tables: ["t_sj_prisonerinfo"]
     dicts: ["GLLB"]
-    rule: "inmates_type：1=普通管理，2=重点/严格管理（两者同义），3=特殊管理。"
+    rule: "inmates_type：1=普通管理（普管），2=重点/严格管理（严管，两者同义），3=特殊管理（特管）。"
 
   - term: "罪名分布"
-    synonyms: ["罪名", "犯罪类型", "涉罪", "高频罪名", "案由"]
+    synonyms: ["罪名", "犯罪类型", "涉罪", "高频罪名", "案由", "犯了什么罪", "什么罪最多"]
     tables: ["t_sj_prisonerinfo", "t_sj_terminal_dict"]
     dicts: ["ZM_HIGH_FREQ_SAMPLE"]
-    rule: "t_sj_prisonerinfo.charge 为数字编码，须 LEFT JOIN t_sj_terminal_dict d ON d.type = 'ZM' AND d.code = p.charge 转中文。"
+    rule: "t_sj_prisonerinfo.charge 存数字编码（非中文），必须 LEFT JOIN t_sj_terminal_dict d ON d.type = 'ZM' AND d.code = p.charge 转中文；fzlx/jtzm 在测试库全为空。"
+
+  - term: "酒驾与危险驾驶罪"
+    synonyms: ["喝酒开车", "酒驾", "醉驾", "酒后驾驶", "醉酒驾驶", "飙车", "危险驾驶", "危险驾驶罪"]
+    tables: ["t_sj_prisonerinfo", "t_sj_terminal_dict"]
+    dicts: ["ZM_HIGH_FREQ_SAMPLE"]
+    rule: "口语“喝酒开车/酒驾/醉驾”对应罪名字典 t_sj_terminal_dict(type='ZM', code='50', name='危险驾驶罪')，也可兼容查询 code='49'(交通肇事罪) 视语境而定。"
+
+  - term: "偷窃与盗窃罪"
+    synonyms: ["偷东西", "偷窃", "小偷", "入室盗窃", "扒窃", "偷盗", "盗窃", "盗窃罪"]
+    tables: ["t_sj_prisonerinfo", "t_sj_terminal_dict"]
+    dicts: ["ZM_HIGH_FREQ_SAMPLE"]
+    rule: "口语“偷东西/偷窃”对应罪名字典 t_sj_terminal_dict(type='ZM', code='210', name='盗窃罪')。"
+
+  - term: "诈骗与金融犯罪"
+    synonyms: ["骗钱", "电诈", "电信诈骗", "诈骗", "诈骗罪", "金融诈骗", "高利转贷", "骗取贷款", "非法吸存", "假币"]
+    tables: ["t_sj_prisonerinfo", "t_sj_terminal_dict"]
+    dicts: ["ZM_HIGH_FREQ_SAMPLE"]
+    rule: "普通诈骗对应 ZM code='211'(诈骗罪)；涉及金融票证/贷款/吸存等可通过 t_sj_terminal_dict(type='ZM') 按 d.name LIKE 关键词匹配。"
+
+  - term: "暴力与赌博涉网罪名"
+    synonyms: ["打架", "打伤人", "斗殴", "故意伤害", "寻衅滋事", "赌博", "开赌场", "开设赌场", "帮信", "帮信罪", "跑分", "卖卡"]
+    tables: ["t_sj_prisonerinfo", "t_sj_terminal_dict"]
+    dicts: ["ZM_HIGH_FREQ_SAMPLE"]
+    rule: "故意伤害罪(code='169')、寻衅滋事罪(code='245')、开设赌场罪(code='260')、帮助信息网络犯罪活动罪(code='445')，统一经 t_sj_terminal_dict(type='ZM') 解码。"
 
   - term: "区县与司法所"
-    synonyms: ["各区", "区局", "区县", "司法所", "区域分布", "区级排名", "天河", "南沙", "白云", "黄埔", "越秀", "花都", "番禺", "海珠", "荔湾", "增城", "从化"]
+    synonyms: ["各区", "区局", "区县", "司法所", "辖区", "区域分布", "区级排名", "哪个区", "天河", "天河区", "南沙", "南沙区", "白云", "白云区", "黄埔", "黄埔区", "越秀", "越秀区", "花都", "花都区", "番禺", "海珠", "荔湾", "增城", "从化"]
     tables: ["t_sfdn_prisonerinfo", "t_sj_prisonerinfo"]
-    rule: "按区县/司法所统计须 LEFT JOIN t_sfdn_prisonerinfo s ON p.id = s.prisonerinfo_id AND s.del = 0 取 s.org_area / s.org_name。"
+    rule: "按区县/司法所统计须 LEFT JOIN t_sfdn_prisonerinfo s ON p.id = s.prisonerinfo_id AND s.del = 0 取 s.org_area / s.org_name（t_sj_prisonerinfo 自身无区县名）。"
 
-  - term: "公益活动与集中教育"
-    synonyms: ["公益活动", "社区服务", "集中教育", "教育学习", "学习教育", "现场签到"]
+  - term: "文化程度与婚姻画像"
+    synonyms: ["学历", "文化程度", "文凭", "本科", "大专", "高中", "初中", "小学", "文盲", "硕士", "博士", "婚姻状况", "婚姻", "未婚", "已婚", "离异", "丧偶", "年龄段", "性别比例", "男女比例"]
+    tables: ["t_sj_prisonerinfo", "t_sj_terminal_dict", "t_sfdn_prisonerinfo"]
+    dicts: ["WHCD", "HYZK", "XB"]
+    rule: "t_sj_prisonerinfo.xl 关联 t_sj_terminal_dict(type='WHCD') 解码文化程度；hyzt 关联 type='HYZK' 解码婚姻状况；sex 1=男、2=女。"
+
+  - term: "公益活动与社区服务"
+    synonyms: ["义工", "做义工", "公益", "公益活动", "公益劳动", "社区服务", "志愿服务", "劳动改造", "扫大街"]
+    tables: ["t_sj_community_task", "t_sj_user_community", "t_sj_sign"]
+    rule: "公益活动/社区服务对应 t_sj_community_task.type = 1，关联 t_sj_user_community(is_get IN (1,2) 表示已确认/已领取)。"
+
+  - term: "集中教育与学习教育"
+    synonyms: ["集中教育", "大课", "集中学习", "教育学习", "学习教育", "现场签到", "上课", "在线学习", "网课"]
     tables: ["t_sj_community_task", "t_sj_user_community", "t_sj_learning", "t_sj_sign"]
-    rule: "t_sj_community_task.type：1=社区服务(公益活动)，2=集中教育；关联 t_sj_user_community 统计参与。"
+    rule: "集中教育对应 t_sj_community_task.type = 2；学习记录表 t_sj_learning 注意驼峰外键 prisonerInfo_id。"
 
-  - term: "谈话走访与汇报"
-    synonyms: ["个别谈话", "谈话教育", "实地走访", "走访", "当面报告", "当面汇报", "思想汇报"]
-    tables: ["t_sj_talk_record", "t_sj_visit_report", "t_sj_face_report", "t_sj_think_record"]
-    rule: "软删除列名各不相同：talk/think 用 id_delete = 0，visit/face 用 isDel = 0；face 关联键为 report_user_id。"
+  - term: "个别谈话教育"
+    synonyms: ["喝茶", "谈心", "约谈", "个别谈话", "个别教育", "谈话教育", "一对一谈话", "谈话记录"]
+    tables: ["t_sj_talk_record"]
+    rule: "个别谈话查 t_sj_talk_record，注意库内软删除列名拼写为 id_delete = 0（非 is_delete）。"
 
-  - term: "心理测评与矫治"
-    synonyms: ["心理测评", "心理健康", "心理咨询", "心理矫治", "心理干预"]
+  - term: "实地走访"
+    synonyms: ["家访", "上门", "入户", "走访", "实地走访", "走访记录", "走访次数"]
+    tables: ["t_sj_visit_report"]
+    rule: "实地走访查 t_sj_visit_report，软删除列为驼峰 isDel = 0。"
+
+  - term: "当面报告与思想汇报"
+    synonyms: ["报到", "面报", "当面报告", "当面汇报", "现场汇报", "写心得", "思想汇报", "书面汇报", "月度汇报"]
+    tables: ["t_sj_face_report", "t_sj_think_record"]
+    dicts: ["BGFS"]
+    rule: "t_sj_face_report 用 report_user_id 关联主档 id 且 isDel = 0；t_sj_think_record 用 prisoner_id 且软删除列为 id_delete = 0。"
+
+  - term: "心理测评与心理矫治"
+    synonyms: ["心理测评", "心理健康", "心理咨询", "心理疏导", "心理矫治", "心理干预", "心理报告", "心理评估", "心理测试"]
     tables: ["t_sj_psychological_counseling_report", "t_sj_prisonerinfo_mental", "t_sj_heart_report"]
-    rule: "心理咨询报告表 del = 0；心理矫治表 isDel = 0 且关联键为 report_user_id。"
+    rule: "心理咨询报告主表 t_sj_psychological_counseling_report(del = 0)；心理矫治表 t_sj_heart_report(isDel = 0, report_user_id = p.id)；t_sj_mental_health_assessment 为空表勿用。"
 
-  - term: "电话报告与外呼"
-    synonyms: ["电话报告", "电话汇报", "外呼", "外呼提醒", "抽查定位", "活体抽查", "随机抽查"]
-    tables: ["t_sj_telephone_report_summary", "t_sj_telephone_report", "t_sj_outbound_personal", "t_sj_random_check_task", "t_sj_random_check_member"]
-    rule: "t_sj_telephone_report_summary 使用 is_del = 0；t_sj_outbound_personal 过滤 type = 0 且不可用 personal_id 直连主档，仅按 dept_code/dept_name 聚合。"
+  - term: "电话报告与外呼提醒"
+    synonyms: ["电话报告", "电话汇报", "打电话汇报", "外呼", "外呼提醒", "语音外呼", "电话催办", "催定位"]
+    tables: ["t_sj_telephone_report_summary", "t_sj_telephone_report", "t_sj_outbound_personal"]
+    rule: "电话报告汇总查 t_sj_telephone_report_summary(is_del = 0)；外呼表 t_sj_outbound_personal 过滤 type = 0（矫正对象）且严禁用 personal_id 直连主档，仅按 dept_code/dept_name 聚合。"
 
-  - term: "请假外出"
-    synonyms: ["请假", "外出", "销假", "跨市请假", "普通外出", "经常性跨市", "审批工单", "请假时长"]
-    tables: ["t_sj_leave_record", "t_sjytj_leave_record", "t_sys_workflow_order"]
+  - term: "抽查定位与活体核验"
+    synonyms: ["抽查定位", "活体抽查", "随机抽查", "突击定位", "点名定位", "活体定位"]
+    tables: ["t_sj_random_check_task", "t_sj_random_check_member"]
+    rule: "t_sj_random_check_member.location_status：0=未提交、1=有效打卡、2=已超时、3=越界。"
+
+  - term: "请假外出与审批工单"
+    synonyms: ["放风", "外出", "请假", "批假", "销假", "请假中", "已销假", "跨市请假", "普通外出", "经常性跨市", "请假时长", "请了多久假", "审批工单", "外出审批"]
+    tables: ["t_sj_leave_record", "t_sjytj_leave_record", "t_sys_workflow_order", "t_sys_workflow_order_progress"]
     dicts: ["QJLX"]
-    rule: "请假表软删除列为 MySQL 保留字，必须写 `delete` = 0；duration 为含中文单位字符串（如 '192小时'、'120分钟'），严禁纯数字 REGEXP 过滤，时长排行/聚合优先用 ROUND(TIMESTAMPDIFF(MINUTE, start_time, end_time) / 60.0, 2)。"
+    rule: "请假表软删除列为 MySQL 保留字，必须写 `delete` = 0 且 status = 0；时长计算统一用 ROUND(TIMESTAMPDIFF(MINUTE, start_time, end_time) / 60.0, 2)（勿直接 SUM 字符串 duration）。"
 
-  - term: "定位与预警"
-    synonyms: ["定位", "打卡", "缺卡", "漏卡", "超时", "越界", "定位异常", "定位预警", "基站越界", "越界审批", "提交率"]
-    tables: ["t_sj_localinfo_check", "t_sj_localinfo_real_time", "t_sj_localinfo_task", "t_sj_overstep_approval", "t_sj_localinfo"]
-    rule: "统计缺卡/超时/越界首选汇总表 t_sj_localinfo_check（status = 0）；查询大表 t_sj_localinfo 必须带 time 时间区间与 del = 0。"
+  - term: "定位越界与踩线告警"
+    synonyms: ["踩线", "跑出范围", "跑出广州", "跑出去", "出市", "越界", "越区", "越界告警", "定位越界", "基站越界", "越界审批", "越界申诉", "电子围栏", "定位预警"]
+    tables: ["t_sj_localinfo_check", "t_sj_localinfo_task", "t_sj_overstep_approval", "t_sj_localinfo"]
+    rule: "统计越界天数首选 t_sj_localinfo_check(status = 0, out_city = 1)；基站越界待办查 t_sj_localinfo_task(del = 0)；越界审批查 t_sj_overstep_approval(deleted = 0)；查 89 万行大表 t_sj_localinfo 必带 time 范围条件与 del = 0。"
 
-  - term: "月度考核达标"
-    synonyms: ["月度考核", "达标率", "学习时长", "服务时长", "考核指标"]
+  - term: "缺卡漏签与超时打卡"
+    synonyms: ["没打卡", "漏签", "漏卡", "缺卡", "未定位", "未提交定位", "没签到", "少打卡", "迟到打卡", "超时打卡", "超时", "打卡情况", "打卡记录", "定位打卡", "定位提交率"]
+    tables: ["t_sj_localinfo_check", "t_sj_localinfo_real_time", "t_sj_localinfo"]
+    rule: "个人或全局每日打卡/缺卡/超时首选汇总表 t_sj_localinfo_check（submit=1 达标，submit=0 缺卡，out_time=1 超时，out_city=1 越界）；查询某人最新一次定位时间可用 t_sj_localinfo_real_time。"
+
+  - term: "月度考核与达标"
+    synonyms: ["达标", "及格", "合格", "考核通过", "未达标", "不及格", "月度考核", "达标率", "学习时长", "服务时长", "集中教育时长", "在线学习时长", "考核指标", "减免时长"]
     tables: ["t_sj_prisonerinfo_detail", "t_sj_prisonerinfo"]
-    rule: "t_sj_prisonerinfo_detail.time 格式为 'yyyy-MM'，提取 json 列指标前须过滤 JSON_VALID(json) = 1。"
+    rule: "t_sj_prisonerinfo_detail.time 格式为 'yyyy-MM'，提取 28 项 JSON 指标（如 studyTime/eduTime/serviceTime/onLineStudy/totalPass/*Pass/remissionLearnTime/remissionServerTime）前必加 JSON_VALID(json) = 1。"
 
   - term: "风险等级与重点关注"
-    synonyms: ["风险等级", "危险性评估", "高风险", "中风险", "低风险", "重点关注", "评估报告"]
+    synonyms: ["风险等级", "高风险", "中风险", "低风险", "重点关注", "重点人", "高危人员", "人员标签", "消极表现"]
     tables: ["t_sj_prisonerinfo", "correction_person_tag_relation", "t_sj_focus"]
-    rule: "当前库 t_sj_prisonerinfo.risk_level_code（1高/2中/3低）与 correction_person_tag_relation 可提供部分风险分布，完整危险性评估报告表待接入。"
+    rule: "t_sj_prisonerinfo.risk_level_code（1高风险/2中风险/3低风险，仅 20/141 非空）与 correction_person_tag_relation(deleted=0) 提供当前库已有风险与标签数据。"
+
+  - term: "笔录与声纹识别（边界说明）"
+    synonyms: ["笔录", "平板记录", "谈话笔录", "调查笔录", "声纹", "声纹识别", "声纹核验", "声纹采集"]
+    tables: ["t_sj_talk_record", "t_sj_telephone_report_summary"]
+    rule: "注意：独立声纹核验表（t_sj_prisoner_voice_print、t_sj_telephone_report_detail）在当前测试库均为 0 行空表；平板笔录表未纳入一期 40 表白名单，需如实说明数据边界。"
+
+  - term: "否定差集查询（从未/没有）"
+    synonyms: ["从未", "从来没", "没有过", "零记录", "一次都没", "未参加", "未走访", "未请假", "从未请假", "从未缺卡", "从未越界", "漏访"]
+    tables: ["t_sj_prisonerinfo", "t_sj_leave_record", "t_sj_visit_report", "t_sj_localinfo_check"]
+    rule: "涉及“从未/没有过/零记录”等否定集合查询，优先以主档为基表使用 NOT EXISTS（而非 LEFT JOIN 后误在 WHERE 过滤右表导致变 INNER JOIN）。"
+
+  - term: "环比与连续趋势"
+    synonyms: ["环比", "月环比", "增长率", "变化趋势", "走势", "逐月", "按月趋势", "补零趋势", "每月变化"]
+    tables: ["t_sj_localinfo_check", "t_sj_psychological_counseling_report", "t_sj_telephone_report_summary", "t_sj_prisonerinfo_detail"]
+    rule: "月度环比统一按月聚合后使用 LAG() OVER (ORDER BY 月份 ASC) 配合 NULLIF(..., 0) 防止除零；连续月份无数据需补零时使用 WITH RECURSIVE 生成月份序列 LEFT JOIN。"
+
+  - term: "缺失数据源业务项（需诚实告知）"
+    synonyms: ["调查评估", "委托机关", "适宜社区矫正", "不适宜", "矫正方案", "方案编号", "方案复核", "危险性评估", "初评", "复评", "评估报告", "指标库V3.0", "债务", "纠纷", "涉黑涉恶", "累犯", "警告信息", "特殊区域围栏"]
+    tables: ["t_sj_prisonerinfo"]
+    rule: "当前测试库缺失或为空的业务源：调查评估委托表(st_data_dcpg 为空)、矫正方案表(仅 1 行且无编号/复核字段)、危险性评估初评复评报告表(不存在)、指标库V3.0及债务/纠纷字段(不存在)、独立警告表(t_sj_warning_info 为空)。涉及上述指标时应诚实告知缺源表，严禁编造。"
