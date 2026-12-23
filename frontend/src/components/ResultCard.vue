@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { formatNumberDisplay, localizeDisplayText, resolveKpiIcon } from '@/data/fallback'
 import BarsBlock from './blocks/BarsBlock.vue'
 import DonutBlock from './blocks/DonutBlock.vue'
@@ -86,6 +86,40 @@ function kpiGridStyle(columns?: number) {
   }
 }
 
+const copiedSummary = ref(false)
+let copyTimer: number | null = null
+
+async function copyConclusion() {
+  const parts = [displayTitle.value.trim(), displaySummary.value.trim()].filter(Boolean)
+  const text = parts.join('\n')
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+  } catch {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    document.execCommand('copy')
+    document.body.removeChild(ta)
+  }
+  copiedSummary.value = true
+  if (copyTimer) window.clearTimeout(copyTimer)
+  copyTimer = window.setTimeout(() => {
+    copiedSummary.value = false
+    copyTimer = null
+  }, 1800)
+}
+
+onBeforeUnmount(() => {
+  if (copyTimer) {
+    window.clearTimeout(copyTimer)
+    copyTimer = null
+  }
+})
+
 function accordionTone(tone?: string): string {
   if (tone === 'success') return '正常'
   if (tone === 'warning') return '超时'
@@ -97,10 +131,22 @@ function accordionTone(tone?: string): string {
 <template>
   <div class="sq-card-head">
     <h3>{{ displayTitle }}</h3>
-    <span v-if="statusMeta" class="sq-status-badge" :class="statusMeta.cls">
-      <i :class="statusMeta.icon" />
-      <span>{{ statusMeta.label }}</span>
-    </span>
+    <div class="sq-card-head-actions">
+      <button
+        type="button"
+        class="sq-copy-summary-btn"
+        :class="{ 'is-copied': copiedSummary }"
+        title="复制标题与业务分析结论"
+        @click="copyConclusion"
+      >
+        <i :class="copiedSummary ? 'ri-check-line' : 'ri-file-copy-line'" aria-hidden="true" />
+        <span>{{ copiedSummary ? '已复制' : '复制结论' }}</span>
+      </button>
+      <span v-if="statusMeta" class="sq-status-badge" :class="statusMeta.cls">
+        <i :class="statusMeta.icon" />
+        <span>{{ statusMeta.label }}</span>
+      </span>
+    </div>
   </div>
 
   <div v-if="card.scope_note" class="sq-scope-note">

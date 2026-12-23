@@ -49,11 +49,21 @@ class Settings(BaseSettings):
     db_query_timeout_sec: int = Field(default=15, ge=1, le=120, alias="DB_QUERY_TIMEOUT_SEC")
     sql_max_limit: int = Field(default=1000, ge=1, le=10000, alias="SQL_MAX_LIMIT")
 
-    # OpenAI-compatible LLM
+    # OpenAI-compatible LLM (dual-tier: fast non-thinking vs deep reasoning)
     llm_base_url: str = Field(default="https://api.deepseek.com/v1", alias="LLM_BASE_URL")
     llm_api_key: str = Field(default="", alias="LLM_API_KEY")
     llm_model: str = Field(default="deepseek-chat", alias="LLM_MODEL")
+    llm_fast_model: str = Field(default="", alias="LLM_FAST_MODEL")
+    llm_reasoning_model: str = Field(default="", alias="LLM_REASONING_MODEL")
+    llm_reasoning_effort: Literal["low", "medium", "high", "max"] = Field(
+        default="high", alias="LLM_REASONING_EFFORT"
+    )
     llm_timeout_sec: float = Field(default=45.0, ge=5.0, le=180.0, alias="LLM_TIMEOUT_SEC")
+    llm_fast_timeout_sec: float = Field(default=30.0, ge=5.0, le=180.0, alias="LLM_FAST_TIMEOUT_SEC")
+    llm_reasoning_timeout_sec: float = Field(
+        default=90.0, ge=10.0, le=300.0, alias="LLM_REASONING_TIMEOUT_SEC"
+    )
+    enable_dual_candidate_sql: bool = Field(default=True, alias="ENABLE_DUAL_CANDIDATE_SQL")
 
     # Optional Embedding Service
     embedding_base_url: str = Field(default="", alias="EMBEDDING_BASE_URL")
@@ -77,6 +87,14 @@ class Settings(BaseSettings):
         return bool(key) and key.lower() not in _PLACEHOLDER_VALUES and bool(self.llm_base_url.strip())
 
     @property
+    def resolved_fast_model(self) -> str:
+        return self.llm_fast_model.strip() or self.llm_model.strip() or "deepseek-chat"
+
+    @property
+    def resolved_reasoning_model(self) -> str:
+        return self.llm_reasoning_model.strip() or self.llm_model.strip() or "deepseek-chat"
+
+    @property
     def embedding_configured(self) -> bool:
         key = self.embedding_api_key.strip()
         return (
@@ -98,16 +116,23 @@ class Settings(BaseSettings):
 
     @property
     def resolved_session_db_path(self) -> Path:
-        p = Path(self.session_db_path)
+        raw = self.session_db_path.strip()
+        if not raw:
+            return BACKEND_ROOT / "data" / "sessions.db"
+        p = Path(raw)
         if not p.is_absolute():
             p = PROJECT_ROOT / p
         return p
 
     @property
     def resolved_semantic_dir(self) -> Path:
-        p = Path(self.semantic_dir)
-        if not p.is_absolute():
-            p = PROJECT_ROOT / p
+        raw = self.semantic_dir.strip()
+        if not raw:
+            p = PROJECT_ROOT / "semantic"
+        else:
+            p = Path(raw)
+            if not p.is_absolute():
+                p = PROJECT_ROOT / p
         if p.exists():
             return p
         # Container fallback when app is mounted/copied at /app/semantic

@@ -307,6 +307,7 @@ tables:
     time_columns: [start_time, end_time, actual_end_time, birth, create_time, update_time]
     core_columns:
       - { name: id, type: int, comment: "主键(矫正对象ID)" }
+      - { name: real_name, type: "varchar(100)", comment: "矫正对象姓名（可用于按姓名精确或模糊检索，展示受 MASK_PII 开关控制）" }
       - { name: SQJZRYBH, type: "varchar(64)", comment: "社区矫正人员编号（大写列名，100%非空；弃用 code 列）" }
       - { name: JZJGSZSFS, type: "varchar(64)", comment: "所属司法所编码（100%非空；org_id/area_code_id 几乎全空）" }
       - { name: is_del, type: "tinyint(1)", comment: "有效标识：0=在管，1=已解矫/移出/终止", examples: ["0(87)", "1(54)"] }

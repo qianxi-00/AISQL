@@ -70,6 +70,23 @@ export interface SessionContext {
 
 export type TraceStatus = 'running' | 'done' | 'repaired' | 'skipped' | 'error'
 
+export interface ProbedValueItem {
+  category: string
+  query: string
+  matched: string[]
+}
+
+export interface SqlCandidateItem {
+  label: string
+  strategy: string
+  sql: string
+  status: 'ok' | 'error'
+  row_count: number
+  duration_ms: number
+  error?: string | null
+  reasoning_content?: string
+}
+
 export interface TraceDetail {
   rewritten_question?: string
   route?: string
@@ -77,6 +94,14 @@ export interface TraceDetail {
   terms?: string[]
   sql?: string
   reasoning?: string
+  reasoning_content?: string
+  complexity?: 'simple' | 'complex'
+  probed_values?: ProbedValueItem[]
+  fewshot_titles?: string[]
+  join_paths?: string[]
+  candidates?: SqlCandidateItem[]
+  winner?: string
+  judge_reason?: string
   guard_checks?: Array<string | { name?: string; passed?: boolean; message?: string }>
   row_count?: number
   error?: string
@@ -139,10 +164,12 @@ export interface EChartsSeriesItem {
   data: Array<EChartsSeriesPoint | number>
 }
 
+export type EChartsChartType = 'bar' | 'horizontal_bar' | 'grouped_bar' | 'line' | 'pie' | 'donut'
+
 export interface EChartsBlockData {
   type: 'echarts'
   title?: string
-  chart_type: 'bar' | 'line' | 'pie'
+  chart_type: EChartsChartType
   x_field?: string
   y_field?: string
   unit?: string

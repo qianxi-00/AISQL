@@ -1,9 +1,13 @@
-# MySQL 8.4 只读问数 Few-Shot 示例（已实库验证）
+# MySQL 8.4 黄金 Few-Shot 示例库（38 条，全部经 gz_correction 实库 dbx 只读验证 0 报错）
+# 规范：100% 简洁中文列别名、100% 英文枚举转中文、严格遵守表名大小写与各表软删除口径
 dialect: mysql
 
 examples:
-  - question: "统计当前在矫对象按管理级别和矫正类别的分布人数"
+  # ==================== 一、基础概览与字典解码（6 条） ====================
+  - question: "统计当前在矫对象按管理级别和矫正类别的人数分布"
     tables: ["t_sj_prisonerinfo"]
+    tags: ["dict_decode"]
+    sql_pattern: "在矫主档过滤 is_del=0 AND correction_status='11'，CASE 归一化 inmates_type 与脏值 jzlb"
     sql: |
       SELECT
         COALESCE(
@@ -13,7 +17,7 @@ examples:
             WHEN 3 THEN '特殊管理'
           END,
           '未分级'
-        ) AS manage_level,
+        ) AS 管理级别,
         CASE
           WHEN jzlb IN ('01', '1', '管制') THEN '管制'
           WHEN jzlb IN ('02', '2', '缓刑') THEN '缓刑'
@@ -21,109 +25,1053 @@ examples:
           WHEN jzlb IN ('04', '4', '暂予监外执行') THEN '暂予监外执行'
           WHEN jzlb IS NULL OR TRIM(jzlb) = '' THEN '未填写'
           ELSE '其他'
-        END AS jzlb_norm,
-        COUNT(*) AS cnt
+        END AS 矫正类别,
+        COUNT(*) AS 人数
       FROM t_sj_prisonerinfo
       WHERE is_del = 0 AND correction_status = '11'
-      GROUP BY manage_level, jzlb_norm
-      ORDER BY cnt DESC
-      LIMIT 100
+      GROUP BY 管理级别, 矫正类别
+      ORDER BY 人数 DESC
+      LIMIT 50
 
-  - question: "查询在矫人员罪名排名前10及人数"
+  - question: "查询当前在矫人员高频罪名排名前10及人数占比"
     tables: ["t_sj_prisonerinfo", "t_sj_terminal_dict"]
+    tags: ["dict_decode", "window_topn"]
+    sql_pattern: "主档 LEFT JOIN t_sj_terminal_dict(type='ZM') 解码数字罪名，窗口函数计算占比"
     sql: |
+      WITH 罪名汇总 AS (
+        SELECT
+          COALESCE(d.name, p.charge, '未填写') AS 罪名,
+          COUNT(*) AS 人数
+        FROM t_sj_prisonerinfo p
+        LEFT JOIN t_sj_terminal_dict d
+          ON d.type = 'ZM' AND d.code = p.charge
+        WHERE p.is_del = 0 AND p.correction_status = '11'
+        GROUP BY 罪名
+      )
       SELECT
-        COALESCE(d.name, p.charge, '未填写') AS charge_name,
-        COUNT(*) AS cnt
-      FROM t_sj_prisonerinfo p
-      LEFT JOIN t_sj_terminal_dict d
-        ON d.type = 'ZM' AND d.code = p.charge
-      WHERE p.is_del = 0 AND p.correction_status = '11'
-      GROUP BY charge_name
-      ORDER BY cnt DESC
+        罪名,
+        人数,
+        ROUND(人数 * 100.0 / SUM(人数) OVER (), 2) AS 占比
+      FROM 罪名汇总
+      ORDER BY 人数 DESC
       LIMIT 10
 
-  - question: "统计各区县当前在矫人数排名"
-    tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo"]
+  - question: "统计当前在矫人员按文化程度和性别的人数分布"
+    tables: ["t_sj_prisonerinfo", "t_sj_terminal_dict"]
+    tags: ["dict_decode"]
+    sql_pattern: "主档 LEFT JOIN t_sj_terminal_dict(type='WHCD') 解码学历，CASE 解码性别"
     sql: |
       SELECT
-        COALESCE(s.org_area, '未归属区') AS district_name,
-        COUNT(*) AS cnt
+        COALESCE(d.name, '未填写') AS 文化程度,
+        CASE p.sex
+          WHEN 1 THEN '男'
+          WHEN 2 THEN '女'
+          WHEN 0 THEN '未知性别'
+          WHEN 9 THEN '未说明性别'
+          ELSE '未填写'
+        END AS 性别,
+        COUNT(*) AS 人数
+      FROM t_sj_prisonerinfo p
+      LEFT JOIN t_sj_terminal_dict d
+        ON d.type = 'WHCD' AND d.code = p.xl
+      WHERE p.is_del = 0 AND p.correction_status = '11'
+      GROUP BY 文化程度, 性别
+      ORDER BY 人数 DESC
+      LIMIT 50
+
+  - question: "统计当前在矫人员按婚姻状况和年龄段的分布情况"
+    tables: ["t_sj_prisonerinfo", "t_sj_terminal_dict"]
+    tags: ["dict_decode"]
+    sql_pattern: "主档 LEFT JOIN t_sj_terminal_dict(type='HYZK') 解码婚姻状况，按年龄分段统计"
+    sql: |
+      SELECT
+        COALESCE(d.name, '未填写') AS 婚姻状况,
+        CASE
+          WHEN p.age IS NULL THEN '未知年龄'
+          WHEN p.age < 18 THEN '18岁以下'
+          WHEN p.age BETWEEN 18 AND 30 THEN '18-30岁'
+          WHEN p.age BETWEEN 31 AND 45 THEN '31-45岁'
+          WHEN p.age BETWEEN 46 AND 60 THEN '46-60岁'
+          ELSE '60岁以上'
+        END AS 年龄段,
+        COUNT(*) AS 人数
+      FROM t_sj_prisonerinfo p
+      LEFT JOIN t_sj_terminal_dict d
+        ON d.type = 'HYZK' AND d.code = p.hyzt
+      WHERE p.is_del = 0 AND p.correction_status = '11'
+      GROUP BY 婚姻状况, 年龄段
+      ORDER BY 人数 DESC
+      LIMIT 50
+
+  - question: "统计各区县当前在矫人数排名及占比"
+    tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo"]
+    tags: ["multi_join", "window_topn"]
+    sql_pattern: "在矫主档 LEFT JOIN t_sfdn_prisonerinfo(del=0) 补全区县名称并计算占比"
+    sql: |
+      WITH 区县汇总 AS (
+        SELECT
+          COALESCE(s.org_area, '未归属区') AS 区县,
+          COUNT(*) AS 人数
+        FROM t_sj_prisonerinfo p
+        LEFT JOIN t_sfdn_prisonerinfo s
+          ON p.id = s.prisonerinfo_id AND s.del = 0
+        WHERE p.is_del = 0 AND p.correction_status = '11'
+        GROUP BY 区县
+      )
+      SELECT
+        区县,
+        人数,
+        ROUND(人数 * 100.0 / SUM(人数) OVER (), 2) AS 占比
+      FROM 区县汇总
+      ORDER BY 人数 DESC
+      LIMIT 50
+
+  - question: "统计当前在矫对象的风险等级分布、重点关注人数及已打标签人数"
+    tables: ["t_sj_prisonerinfo", "t_sj_focus", "correction_person_tag_relation"]
+    tags: ["multi_join", "anti_fanout_cte", "dict_decode"]
+    sql_pattern: "先用 CTE 对重点关注表和标签表按人去重，再关联主档防止 1:N 膨胀"
+    sql: |
+      WITH 关注人员 AS (
+        SELECT DISTINCT prisoner_id
+        FROM t_sj_focus
+      ),
+      有标签人员 AS (
+        SELECT DISTINCT person_id
+        FROM correction_person_tag_relation
+        WHERE deleted = 0
+      )
+      SELECT
+        CASE p.risk_level_code
+          WHEN 1 THEN '高风险'
+          WHEN 2 THEN '中风险'
+          WHEN 3 THEN '低风险'
+          ELSE '未评估'
+        END AS 风险等级,
+        COUNT(*) AS 在矫人数,
+        SUM(CASE WHEN p.is_key = 1 OR f.prisoner_id IS NOT NULL THEN 1 ELSE 0 END) AS 重点关注人数,
+        SUM(CASE WHEN t.person_id IS NOT NULL THEN 1 ELSE 0 END) AS 已打标签人数
+      FROM t_sj_prisonerinfo p
+      LEFT JOIN 关注人员 f ON p.id = f.prisoner_id
+      LEFT JOIN 有标签人员 t ON p.id = t.person_id
+      WHERE p.is_del = 0 AND p.correction_status = '11'
+      GROUP BY 风险等级
+      ORDER BY 在矫人数 DESC
+      LIMIT 20
+
+  # ==================== 二、3~4 表跨业务联查 + CTE 防 1:N 膨胀（7 条） ====================
+  - question: "对比各区县当前在矫人数、累计实地走访次数和心理咨询报告数"
+    tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo", "t_sj_visit_report", "t_sj_psychological_counseling_report"]
+    tags: ["multi_join", "anti_fanout_cte", "cross_domain"]
+    sql_pattern: "CTE 按人员ID分别预聚合走访与心理报告次数，再关联主档与司法大脑表按区县汇总，彻底避免 1:N 笛卡尔膨胀"
+    sql: |
+      WITH 走访统计 AS (
+        SELECT prisoner_id, COUNT(*) AS 走访次数
+        FROM t_sj_visit_report
+        WHERE isDel = 0
+        GROUP BY prisoner_id
+      ),
+      心理统计 AS (
+        SELECT prisoner_id, COUNT(*) AS 心理报告数
+        FROM t_sj_psychological_counseling_report
+        WHERE del = 0
+        GROUP BY prisoner_id
+      )
+      SELECT
+        COALESCE(s.org_area, '未归属区') AS 区县,
+        COUNT(*) AS 在矫人数,
+        COALESCE(SUM(v.走访次数), 0) AS 累计走访次数,
+        COALESCE(SUM(m.心理报告数), 0) AS 心理咨询报告数
       FROM t_sj_prisonerinfo p
       LEFT JOIN t_sfdn_prisonerinfo s
         ON p.id = s.prisonerinfo_id AND s.del = 0
+      LEFT JOIN 走访统计 v ON p.id = v.prisoner_id
+      LEFT JOIN 心理统计 m ON p.id = m.prisoner_id
       WHERE p.is_del = 0 AND p.correction_status = '11'
-      GROUP BY district_name
-      ORDER BY cnt DESC
+      GROUP BY 区县
+      ORDER BY 在矫人数 DESC
       LIMIT 50
 
-  - question: "统计近6个月在矫对象的月度考核达标人数和平均学习时长"
-    tables: ["t_sj_prisonerinfo_detail"]
+  - question: "综合对比各区县在矫人数、有效请假次数、累计缺卡天数和越界天数"
+    tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo", "t_sj_leave_record", "t_sj_localinfo_check"]
+    tags: ["multi_join", "anti_fanout_cte", "cross_domain"]
+    sql_pattern: "4 表跨业务联查：CTE 按人预聚合请假与定位汇总表，外层按区县汇总防膨胀"
     sql: |
+      WITH 请假汇总 AS (
+        SELECT prisoner_id, COUNT(*) AS 请假次数
+        FROM t_sj_leave_record
+        WHERE `delete` = 0 AND status = 0
+        GROUP BY prisoner_id
+      ),
+      定位异常汇总 AS (
+        SELECT
+          prisonerinfo_id,
+          SUM(CASE WHEN submit = 0 THEN 1 ELSE 0 END) AS 缺卡天数,
+          SUM(CASE WHEN out_city = 1 THEN 1 ELSE 0 END) AS 越界天数,
+          SUM(CASE WHEN out_time = 1 THEN 1 ELSE 0 END) AS 超时天数
+        FROM t_sj_localinfo_check
+        WHERE status = 0
+        GROUP BY prisonerinfo_id
+      )
       SELECT
-        time AS stat_month,
-        COUNT(*) AS person_cnt,
-        SUM(CASE WHEN pass = 1 THEN 1 ELSE 0 END) AS pass_cnt,
-        ROUND(AVG(CAST(JSON_UNQUOTE(JSON_EXTRACT(json, '$.studyTime')) AS DECIMAL(10, 2))), 2) AS avg_study_time
-      FROM t_sj_prisonerinfo_detail
-      WHERE time >= '2026-07' AND JSON_VALID(json) = 1
-      GROUP BY stat_month
-      ORDER BY stat_month DESC
-      LIMIT 12
+        COALESCE(s.org_area, '未归属区') AS 区县,
+        COUNT(*) AS 在矫人数,
+        COALESCE(SUM(l.请假次数), 0) AS 有效请假次数,
+        COALESCE(SUM(c.缺卡天数), 0) AS 累计缺卡天数,
+        COALESCE(SUM(c.越界天数), 0) AS 累计越界天数,
+        COALESCE(SUM(c.超时天数), 0) AS 累计超时天数
+      FROM t_sj_prisonerinfo p
+      LEFT JOIN t_sfdn_prisonerinfo s
+        ON p.id = s.prisonerinfo_id AND s.del = 0
+      LEFT JOIN 请假汇总 l ON p.id = l.prisoner_id
+      LEFT JOIN 定位异常汇总 c ON p.id = c.prisonerinfo_id
+      WHERE p.is_del = 0 AND p.correction_status = '11'
+      GROUP BY 区县
+      ORDER BY 在矫人数 DESC
+      LIMIT 50
 
-  - question: "统计已解矫、移出和终止矫正的人数分布"
-    tables: ["t_sj_prisonerinfo"]
+  - question: "统计各司法所在矫人数以及当面报告、个别谈话和思想汇报的执行次数"
+    tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo", "t_sj_face_report", "t_sj_talk_record", "t_sj_think_record"]
+    tags: ["multi_join", "anti_fanout_cte", "cross_domain"]
+    sql_pattern: "5 表联查：分别按人预聚合当面报告(report_user_id/isDel)、个别谈话(id_delete)、思想汇报(id_delete)，按司法所汇总"
     sql: |
+      WITH 当面报告汇总 AS (
+        SELECT report_user_id AS prisoner_id, COUNT(*) AS 次数
+        FROM t_sj_face_report
+        WHERE isDel = 0
+        GROUP BY report_user_id
+      ),
+      谈话汇总 AS (
+        SELECT prisoner_id, COUNT(*) AS 次数
+        FROM t_sj_talk_record
+        WHERE id_delete = 0
+        GROUP BY prisoner_id
+      ),
+      汇报汇总 AS (
+        SELECT prisoner_id, COUNT(*) AS 次数
+        FROM t_sj_think_record
+        WHERE id_delete = 0
+        GROUP BY prisoner_id
+      )
       SELECT
-        COALESCE(end_type, 'UNKNOWN') AS end_type_norm,
-        COUNT(*) AS cnt
-      FROM t_sj_prisonerinfo
-      WHERE is_del = 1
-      GROUP BY end_type_norm
-      ORDER BY cnt DESC
+        COALESCE(s.org_area, '未归属区') AS 区县,
+        COALESCE(s.org_name, p.JZJGSZSFS) AS 司法所,
+        COUNT(*) AS 在矫人数,
+        COALESCE(SUM(f.次数), 0) AS 当面报告次数,
+        COALESCE(SUM(t.次数), 0) AS 个别谈话次数,
+        COALESCE(SUM(th.次数), 0) AS 思想汇报次数
+      FROM t_sj_prisonerinfo p
+      LEFT JOIN t_sfdn_prisonerinfo s
+        ON p.id = s.prisonerinfo_id AND s.del = 0
+      LEFT JOIN 当面报告汇总 f ON p.id = f.prisoner_id
+      LEFT JOIN 谈话汇总 t ON p.id = t.prisoner_id
+      LEFT JOIN 汇报汇总 th ON p.id = th.prisoner_id
+      WHERE p.is_del = 0 AND p.correction_status = '11'
+      GROUP BY 区县, 司法所
+      ORDER BY 在矫人数 DESC
+      LIMIT 50
+
+  - question: "按管理级别对比在矫人员的实地走访、个别谈话、请假次数和越界审批次数"
+    tables: ["t_sj_prisonerinfo", "t_sj_visit_report", "t_sj_talk_record", "t_sj_leave_record", "t_sj_overstep_approval"]
+    tags: ["multi_join", "anti_fanout_cte", "cross_domain", "dict_decode"]
+    sql_pattern: "CTE 分表按人预聚合 4 类监管行为，外层按管理级别聚合防止 1:N 膨胀"
+    sql: |
+      WITH 走访 AS (
+        SELECT prisoner_id, COUNT(*) AS 次数 FROM t_sj_visit_report WHERE isDel = 0 GROUP BY prisoner_id
+      ),
+      谈话 AS (
+        SELECT prisoner_id, COUNT(*) AS 次数 FROM t_sj_talk_record WHERE id_delete = 0 GROUP BY prisoner_id
+      ),
+      请假 AS (
+        SELECT prisoner_id, COUNT(*) AS 次数 FROM t_sj_leave_record WHERE `delete` = 0 AND status = 0 GROUP BY prisoner_id
+      ),
+      越界审批 AS (
+        SELECT prisoner_id, COUNT(*) AS 次数 FROM t_sj_overstep_approval WHERE deleted = 0 GROUP BY prisoner_id
+      )
+      SELECT
+        COALESCE(
+          CASE p.inmates_type
+            WHEN 1 THEN '普通管理'
+            WHEN 2 THEN '重点/严格管理'
+            WHEN 3 THEN '特殊管理'
+          END,
+          '未分级'
+        ) AS 管理级别,
+        COUNT(*) AS 在矫人数,
+        COALESCE(SUM(v.次数), 0) AS 走访次数,
+        COALESCE(SUM(t.次数), 0) AS 谈话次数,
+        COALESCE(SUM(l.次数), 0) AS 请假次数,
+        COALESCE(SUM(o.次数), 0) AS 越界审批次数
+      FROM t_sj_prisonerinfo p
+      LEFT JOIN 走访 v ON p.id = v.prisoner_id
+      LEFT JOIN 谈话 t ON p.id = t.prisoner_id
+      LEFT JOIN 请假 l ON p.id = l.prisoner_id
+      LEFT JOIN 越界审批 o ON p.id = o.prisoner_id
+      WHERE p.is_del = 0 AND p.correction_status = '11'
+      GROUP BY 管理级别
+      ORDER BY 在矫人数 DESC
       LIMIT 20
 
-  - question: "统计请假外出按外出类别和请假状态的记录数"
-    tables: ["t_sj_leave_record"]
-    sql: |
-      SELECT
-        CASE WHEN leave_type = '' OR leave_type IS NULL THEN '未分类' ELSE leave_type END AS leave_type_norm,
-        CASE leave_status WHEN 1 THEN '请假中' WHEN 2 THEN '已销假' ELSE '未知' END AS leave_state,
-        COUNT(*) AS cnt
-      FROM t_sj_leave_record
-      WHERE `delete` = 0 AND status = 0
-      GROUP BY leave_type_norm, leave_state
-      ORDER BY cnt DESC
-      LIMIT 50
-
-  - question: "按月统计每日定位汇总中的缺卡、超时与越界人天数"
-    tables: ["t_sj_localinfo_check"]
-    sql: |
-      SELECT
-        DATE_FORMAT(time, '%Y-%m') AS stat_month,
-        COUNT(*) AS check_days,
-        SUM(CASE WHEN submit = 0 THEN 1 ELSE 0 END) AS missing_days,
-        SUM(CASE WHEN out_time = 1 THEN 1 ELSE 0 END) AS overtime_days,
-        SUM(CASE WHEN out_city = 1 THEN 1 ELSE 0 END) AS out_city_days
-      FROM t_sj_localinfo_check
-      WHERE status = 0
-      GROUP BY stat_month
-      ORDER BY stat_month DESC
-      LIMIT 12
-
-  - question: "统计公益活动和集中教育的开展场次与参与人次"
+  - question: "统计公益活动和集中教育的开展场次、指派人次与实际参与率"
     tables: ["t_sj_community_task", "t_sj_user_community"]
+    tags: ["multi_join", "dict_decode"]
+    sql_pattern: "任务表 LEFT JOIN 参与关联表，按任务类型汇总场次、指派人次与确认领取率"
     sql: |
       SELECT
         CASE t.type
           WHEN 1 THEN '社区服务(公益活动)'
           WHEN 2 THEN '集中教育'
           ELSE '其他'
-        END AS task_type,
-        COUNT(DISTINCT t.id) AS task_cnt,
-        COUNT(uc.prisonerinfo_id) AS assign_cnt,
-        SUM(CASE WHEN uc.is_get IN (1, 2) THEN 1 ELSE 0 END) AS joined_cnt
+        END AS 活动类型,
+        COUNT(DISTINCT t.id) AS 开展场次,
+        COUNT(uc.prisonerinfo_id) AS 指派人次,
+        SUM(CASE WHEN uc.is_get IN (1, 2) THEN 1 ELSE 0 END) AS 实际参与人次,
+        ROUND(
+          SUM(CASE WHEN uc.is_get IN (1, 2) THEN 1 ELSE 0 END) * 100.0
+          / NULLIF(COUNT(uc.prisonerinfo_id), 0),
+          2
+        ) AS 参与率
       FROM t_sj_community_task t
       LEFT JOIN t_sj_user_community uc ON t.id = uc.task_id
-      GROUP BY t.type
+      GROUP BY 活动类型
+      ORDER BY 开展场次 DESC
       LIMIT 20
+
+  - question: "对比各区县心理评测设置人数、心理咨询报告数和心理矫治次数"
+    tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo", "t_sj_prisonerinfo_mental", "t_sj_psychological_counseling_report", "t_sj_heart_report"]
+    tags: ["multi_join", "anti_fanout_cte", "cross_domain"]
+    sql_pattern: "心理三表分别按人预聚合（注意 heart_report 用 report_user_id/isDel），再关联区县统计"
+    sql: |
+      WITH 心理设置 AS (
+        SELECT prisonerinfo_id AS prisoner_id, COUNT(*) AS 设置次数
+        FROM t_sj_prisonerinfo_mental
+        GROUP BY prisonerinfo_id
+      ),
+      咨询报告 AS (
+        SELECT prisoner_id, COUNT(*) AS 报告数
+        FROM t_sj_psychological_counseling_report
+        WHERE del = 0
+        GROUP BY prisoner_id
+      ),
+      心理矫治 AS (
+        SELECT report_user_id AS prisoner_id, COUNT(*) AS 矫治次数
+        FROM t_sj_heart_report
+        WHERE isDel = 0
+        GROUP BY report_user_id
+      )
+      SELECT
+        COALESCE(s.org_area, '未归属区') AS 区县,
+        COUNT(*) AS 在矫人数,
+        SUM(CASE WHEN pm.prisoner_id IS NOT NULL THEN 1 ELSE 0 END) AS 已设心理评测人数,
+        COALESCE(SUM(pr.报告数), 0) AS 心理咨询报告数,
+        COALESCE(SUM(hr.矫治次数), 0) AS 心理矫治次数
+      FROM t_sj_prisonerinfo p
+      LEFT JOIN t_sfdn_prisonerinfo s
+        ON p.id = s.prisonerinfo_id AND s.del = 0
+      LEFT JOIN 心理设置 pm ON p.id = pm.prisoner_id
+      LEFT JOIN 咨询报告 pr ON p.id = pr.prisoner_id
+      LEFT JOIN 心理矫治 hr ON p.id = hr.prisoner_id
+      WHERE p.is_del = 0 AND p.correction_status = '11'
+      GROUP BY 区县
+      ORDER BY 心理咨询报告数 DESC
+      LIMIT 50
+
+  - question: "统计活体随机抽查定位的任务数、抽查人次及各打卡结果分布"
+    tables: ["t_sj_random_check_task", "t_sj_random_check_member"]
+    tags: ["multi_join", "dict_decode"]
+    sql_pattern: "抽查任务主表关联成员结果表，解码 location_status 与 risk_level_code"
+    sql: |
+      SELECT
+        CASE m.location_status
+          WHEN 0 THEN '未提交'
+          WHEN 1 THEN '有效打卡'
+          WHEN 2 THEN '已超时'
+          WHEN 3 THEN '越界'
+          ELSE '未知'
+        END AS 打卡结果,
+        CASE m.risk_level_code
+          WHEN 1 THEN '高风险'
+          WHEN 2 THEN '中风险'
+          WHEN 3 THEN '低风险'
+          WHEN 4 THEN '未评估'
+          ELSE '未知'
+        END AS 风险等级快照,
+        COUNT(DISTINCT t.id) AS 涉及任务数,
+        COUNT(m.id) AS 抽查人次
+      FROM t_sj_random_check_task t
+      INNER JOIN t_sj_random_check_member m ON t.id = m.task_id
+      GROUP BY 打卡结果, 风险等级快照
+      ORDER BY 抽查人次 DESC
+      LIMIT 50
+
+  # ==================== 三、窗口函数分组 Top-N 与月度环比（6 条） ====================
+  - question: "查询每个区县当前在矫人数排名前2的司法所"
+    tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo"]
+    tags: ["window_topn", "multi_join"]
+    sql_pattern: "先按区县+司法所汇总在矫人数，再用 ROW_NUMBER() OVER(PARTITION BY 区县 ORDER BY 人数 DESC) 取前 2"
+    sql: |
+      WITH 司法所人数 AS (
+        SELECT
+          COALESCE(s.org_area, '未归属区') AS 区县,
+          COALESCE(s.org_name, p.JZJGSZSFS) AS 司法所,
+          COUNT(*) AS 在矫人数
+        FROM t_sj_prisonerinfo p
+        LEFT JOIN t_sfdn_prisonerinfo s
+          ON p.id = s.prisonerinfo_id AND s.del = 0
+        WHERE p.is_del = 0 AND p.correction_status = '11'
+        GROUP BY 区县, 司法所
+      ),
+      区内排名 AS (
+        SELECT
+          区县,
+          司法所,
+          在矫人数,
+          ROW_NUMBER() OVER (PARTITION BY 区县 ORDER BY 在矫人数 DESC, 司法所 ASC) AS 区内名次
+        FROM 司法所人数
+      )
+      SELECT 区县, 区内名次, 司法所, 在矫人数
+      FROM 区内排名
+      WHERE 区内名次 <= 2
+      ORDER BY 区县 ASC, 区内名次 ASC
+      LIMIT 50
+
+  - question: "查询每个区县累计缺卡天数排名前3的在矫对象"
+    tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo", "t_sj_localinfo_check"]
+    tags: ["window_topn", "multi_join", "anti_fanout_cte"]
+    sql_pattern: "CTE 先按人汇总缺卡天数，再关联区县与司法所用 ROW_NUMBER() 取每区 Top3"
+    sql: |
+      WITH 个人缺卡 AS (
+        SELECT
+          prisonerinfo_id,
+          COUNT(*) AS 监测天数,
+          SUM(CASE WHEN submit = 0 THEN 1 ELSE 0 END) AS 缺卡天数,
+          SUM(CASE WHEN out_city = 1 THEN 1 ELSE 0 END) AS 越界天数
+        FROM t_sj_localinfo_check
+        WHERE status = 0
+        GROUP BY prisonerinfo_id
+      ),
+      区县排位 AS (
+        SELECT
+          COALESCE(s.org_area, '未归属区') AS 区县,
+          COALESCE(s.org_name, p.JZJGSZSFS) AS 司法所,
+          p.SQJZRYBH AS 矫正编号,
+          c.监测天数,
+          c.缺卡天数,
+          c.越界天数,
+          ROW_NUMBER() OVER (PARTITION BY COALESCE(s.org_area, '未归属区') ORDER BY c.缺卡天数 DESC, c.越界天数 DESC) AS 区内排名
+        FROM t_sj_prisonerinfo p
+        INNER JOIN 个人缺卡 c ON p.id = c.prisonerinfo_id
+        LEFT JOIN t_sfdn_prisonerinfo s
+          ON p.id = s.prisonerinfo_id AND s.del = 0
+        WHERE p.is_del = 0 AND p.correction_status = '11'
+      )
+      SELECT 区县, 区内排名, 司法所, 矫正编号, 监测天数, 缺卡天数, 越界天数
+      FROM 区县排位
+      WHERE 区内排名 <= 3
+      ORDER BY 区县 ASC, 区内排名 ASC
+      LIMIT 50
+
+  - question: "统计心理咨询报告近12个月的月度数量及环比增长率"
+    tables: ["t_sj_psychological_counseling_report"]
+    tags: ["mom_growth", "time_trend"]
+    sql_pattern: "按月聚合后用 LAG() 窗口函数计算上月数量与环比增长率"
+    sql: |
+      WITH 月度报告 AS (
+        SELECT
+          DATE_FORMAT(create_time, '%Y-%m') AS 月份,
+          COUNT(*) AS 报告数量
+        FROM t_sj_psychological_counseling_report
+        WHERE del = 0 AND create_time IS NOT NULL
+        GROUP BY 月份
+      ),
+      环比计算 AS (
+        SELECT
+          月份,
+          报告数量,
+          LAG(报告数量) OVER (ORDER BY 月份 ASC) AS 上月数量
+        FROM 月度报告
+      )
+      SELECT
+        月份,
+        报告数量,
+        COALESCE(上月数量, 0) AS 上月数量,
+        ROUND((报告数量 - 上月数量) * 100.0 / NULLIF(上月数量, 0), 2) AS 环比增长率
+      FROM 环比计算
+      ORDER BY 月份 DESC
+      LIMIT 12
+
+  - question: "按月统计电话报告的应报总次数、已拨打次数、完成率及已拨次数环比"
+    tables: ["t_sj_telephone_report_summary"]
+    tags: ["mom_growth", "time_trend"]
+    sql_pattern: "按 start_time 月份聚合电话报告汇总表，用 LAG() 计算月度环比"
+    sql: |
+      WITH 月度电话 AS (
+        SELECT
+          DATE_FORMAT(start_time, '%Y-%m') AS 月份,
+          SUM(total) AS 应报总次数,
+          SUM(call_number) AS 已拨打次数
+        FROM t_sj_telephone_report_summary
+        WHERE is_del = 0 AND start_time IS NOT NULL
+        GROUP BY 月份
+      ),
+      月度环比 AS (
+        SELECT
+          月份,
+          应报总次数,
+          已拨打次数,
+          ROUND(已拨打次数 * 100.0 / NULLIF(应报总次数, 0), 2) AS 完成率,
+          LAG(已拨打次数) OVER (ORDER BY 月份 ASC) AS 上月已拨打次数
+        FROM 月度电话
+      )
+      SELECT
+        月份,
+        应报总次数,
+        已拨打次数,
+        完成率,
+        ROUND((已拨打次数 - 上月已拨打次数) * 100.0 / NULLIF(上月已拨打次数, 0), 2) AS 环比增长率
+      FROM 月度环比
+      ORDER BY 月份 DESC
+      LIMIT 12
+
+  - question: "按月统计每日定位监测人天数、缺卡天数、超时天数、越界天数及缺卡环比"
+    tables: ["t_sj_localinfo_check"]
+    tags: ["mom_growth", "time_trend"]
+    sql_pattern: "基于定位汇总表按月统计缺卡/超时/越界，用 LAG() 计算缺卡天数环比"
+    sql: |
+      WITH 月度定位 AS (
+        SELECT
+          DATE_FORMAT(time, '%Y-%m') AS 月份,
+          COUNT(*) AS 监测人天数,
+          SUM(CASE WHEN submit = 0 THEN 1 ELSE 0 END) AS 缺卡天数,
+          SUM(CASE WHEN out_time = 1 THEN 1 ELSE 0 END) AS 超时天数,
+          SUM(CASE WHEN out_city = 1 THEN 1 ELSE 0 END) AS 越界天数
+        FROM t_sj_localinfo_check
+        WHERE status = 0
+        GROUP BY 月份
+      ),
+      环比 AS (
+        SELECT
+          月份,
+          监测人天数,
+          缺卡天数,
+          超时天数,
+          越界天数,
+          LAG(缺卡天数) OVER (ORDER BY 月份 ASC) AS 上月缺卡天数
+        FROM 月度定位
+      )
+      SELECT
+        月份,
+        监测人天数,
+        缺卡天数,
+        超时天数,
+        越界天数,
+        ROUND((缺卡天数 - 上月缺卡天数) * 100.0 / NULLIF(上月缺卡天数, 0), 2) AS 缺卡环比增长率
+      FROM 环比
+      ORDER BY 月份 DESC
+      LIMIT 12
+
+  - question: "统计2026年下半年每月请假外出次数与累计请假小时数（无数据月份补零）"
+    tables: ["t_sj_leave_record"]
+    tags: ["time_trend", "leave_duration"]
+    sql_pattern: "递归 CTE 生成连续月份序列 LEFT JOIN 请假表补零，并用 TIMESTAMPDIFF 计算请假小时数"
+    sql: |
+      WITH RECURSIVE 月份序列 AS (
+        SELECT DATE('2026-07-01') AS 月首
+        UNION ALL
+        SELECT DATE_ADD(月首, INTERVAL 1 MONTH)
+        FROM 月份序列
+        WHERE 月首 < DATE('2026-12-01')
+      ),
+      月度请假 AS (
+        SELECT
+          DATE_FORMAT(start_time, '%Y-%m') AS 月份,
+          COUNT(*) AS 请假次数,
+          ROUND(SUM(TIMESTAMPDIFF(MINUTE, start_time, end_time) / 60.0), 2) AS 累计请假时长_小时
+        FROM t_sj_leave_record
+        WHERE `delete` = 0 AND status = 0
+          AND start_time >= '2026-07-01' AND start_time < '2027-01-01'
+        GROUP BY 月份
+      )
+      SELECT
+        DATE_FORMAT(m.月首, '%Y-%m') AS 月份,
+        COALESCE(l.请假次数, 0) AS 请假次数,
+        COALESCE(l.累计请假时长_小时, 0) AS 累计请假时长_小时
+      FROM 月份序列 m
+      LEFT JOIN 月度请假 l ON DATE_FORMAT(m.月首, '%Y-%m') = l.月份
+      ORDER BY 月份 ASC
+      LIMIT 12
+
+  # ==================== 四、JSON 28 项考核指标多维度拆解（5 条） ====================
+  - question: "统计近6个月在矫对象月度考核达标率、平均学习时长与平均社区服务时长"
+    tables: ["t_sj_prisonerinfo_detail"]
+    tags: ["json_kpi", "time_trend"]
+    sql_pattern: "校验 JSON_VALID(json)=1 后提取 studyTime/serviceTime/eduTime，按 time(yyyy-MM) 聚合"
+    sql: |
+      SELECT
+        time AS 月份,
+        COUNT(*) AS 考核人数,
+        SUM(CASE WHEN pass = 1 THEN 1 ELSE 0 END) AS 总达标人数,
+        ROUND(SUM(CASE WHEN pass = 1 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS 总达标率,
+        ROUND(AVG(CAST(JSON_UNQUOTE(JSON_EXTRACT(json, '$.studyTime')) AS DECIMAL(10, 2))), 2) AS 平均学习时长,
+        ROUND(AVG(CAST(JSON_UNQUOTE(JSON_EXTRACT(json, '$.eduTime')) AS DECIMAL(10, 2))), 2) AS 平均集中教育时长,
+        ROUND(AVG(CAST(JSON_UNQUOTE(JSON_EXTRACT(json, '$.serviceTime')) AS DECIMAL(10, 2))), 2) AS 平均社区服务时长
+      FROM t_sj_prisonerinfo_detail
+      WHERE time >= '2026-07' AND JSON_VALID(json) = 1
+      GROUP BY 月份
+      ORDER BY 月份 DESC
+      LIMIT 12
+
+  - question: "拆解最新考核月份各项细分考核指标（学习、集中教育、社区服务、思想汇报、谈话、走访、当面与电话报告）的达标率"
+    tables: ["t_sj_prisonerinfo_detail"]
+    tags: ["json_kpi"]
+    sql_pattern: "定位最新考核月份，一次性展开 9 个布尔 *Pass 字段计算各分项达标率"
+    sql: |
+      WITH 最新月份 AS (
+        SELECT MAX(time) AS ym
+        FROM t_sj_prisonerinfo_detail
+        WHERE JSON_VALID(json) = 1
+      )
+      SELECT
+        d.time AS 月份,
+        COUNT(*) AS 考核人数,
+        ROUND(SUM(CASE WHEN JSON_EXTRACT(d.json, '$.totalPass') = true THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS 总达标率,
+        ROUND(SUM(CASE WHEN JSON_EXTRACT(d.json, '$.studyTimePass') = true THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS 学习时长达标率,
+        ROUND(SUM(CASE WHEN JSON_EXTRACT(d.json, '$.focusEduPass') = true THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS 集中教育达标率,
+        ROUND(SUM(CASE WHEN JSON_EXTRACT(d.json, '$.serviceTimePass') = true THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS 社区服务达标率,
+        ROUND(SUM(CASE WHEN JSON_EXTRACT(d.json, '$.mindReportPass') = true THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS 思想汇报达标率,
+        ROUND(SUM(CASE WHEN JSON_EXTRACT(d.json, '$.individualPass') = true THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS 个别谈话达标率,
+        ROUND(SUM(CASE WHEN JSON_EXTRACT(d.json, '$.locationWalkPass') = true THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS 实地走访达标率,
+        ROUND(SUM(CASE WHEN JSON_EXTRACT(d.json, '$.faceReportPass') = true THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS 当面报告达标率,
+        ROUND(SUM(CASE WHEN JSON_EXTRACT(d.json, '$.mobileReportPass') = true THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS 电话报告达标率
+      FROM t_sj_prisonerinfo_detail d
+      INNER JOIN 最新月份 m ON d.time = m.ym
+      WHERE JSON_VALID(d.json) = 1
+      GROUP BY d.time
+      LIMIT 10
+
+  - question: "按区县对比最新考核月份的达标率、平均在线学习时长和社区服务时长"
+    tables: ["t_sj_prisonerinfo_detail", "t_sj_prisonerinfo", "t_sfdn_prisonerinfo"]
+    tags: ["json_kpi", "multi_join"]
+    sql_pattern: "考核明细关联人员主档与区县表，按区县聚合 JSON 时长与达标率"
+    sql: |
+      WITH 最新月份 AS (
+        SELECT MAX(time) AS ym
+        FROM t_sj_prisonerinfo_detail
+        WHERE JSON_VALID(json) = 1
+      )
+      SELECT
+        COALESCE(s.org_area, '未归属区') AS 区县,
+        COUNT(*) AS 考核人数,
+        SUM(CASE WHEN d.pass = 1 THEN 1 ELSE 0 END) AS 达标人数,
+        ROUND(AVG(CAST(JSON_UNQUOTE(JSON_EXTRACT(d.json, '$.onLineStudy')) AS DECIMAL(10, 2))), 2) AS 平均在线学习时长,
+        ROUND(AVG(CAST(JSON_UNQUOTE(JSON_EXTRACT(d.json, '$.serviceTime')) AS DECIMAL(10, 2))), 2) AS 平均社区服务时长
+      FROM t_sj_prisonerinfo_detail d
+      INNER JOIN 最新月份 m ON d.time = m.ym
+      INNER JOIN t_sj_prisonerinfo p ON d.prisoner_id = p.id
+      LEFT JOIN t_sfdn_prisonerinfo s
+        ON p.id = s.prisonerinfo_id AND s.del = 0
+      WHERE JSON_VALID(d.json) = 1
+      GROUP BY 区县
+      ORDER BY 考核人数 DESC
+      LIMIT 50
+
+  - question: "统计各月份获得学习时长减免或社区服务时长减免的人次与累计减免时长"
+    tables: ["t_sj_prisonerinfo_detail"]
+    tags: ["json_kpi", "time_trend"]
+    sql_pattern: "解析 JSON 中 remissionLearnTime 与 remissionServerTime，按月汇总减免人次与总时长"
+    sql: |
+      SELECT
+        time AS 月份,
+        SUM(CASE WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(json, '$.remissionLearnTime')) AS DECIMAL(10, 2)) > 0 THEN 1 ELSE 0 END) AS 学习减免人次,
+        ROUND(SUM(CAST(JSON_UNQUOTE(JSON_EXTRACT(json, '$.remissionLearnTime')) AS DECIMAL(10, 2))), 2) AS 累计学习减免时长,
+        SUM(CASE WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(json, '$.remissionServerTime')) AS DECIMAL(10, 2)) > 0 THEN 1 ELSE 0 END) AS 服务减免人次,
+        ROUND(SUM(CAST(JSON_UNQUOTE(JSON_EXTRACT(json, '$.remissionServerTime')) AS DECIMAL(10, 2))), 2) AS 累计服务减免时长
+      FROM t_sj_prisonerinfo_detail
+      WHERE time >= '2026-01' AND JSON_VALID(json) = 1
+      GROUP BY 月份
+      ORDER BY 月份 DESC
+      LIMIT 12
+
+  - question: "按管理级别对比最新考核月份的定位次数、实地走访、当面报告和心理测试完成总量"
+    tables: ["t_sj_prisonerinfo_detail", "t_sj_prisonerinfo"]
+    tags: ["json_kpi", "multi_join", "dict_decode"]
+    sql_pattern: "考核明细关联主档，按管理级别汇总 JSON 中多项监管执行次数"
+    sql: |
+      WITH 最新月份 AS (
+        SELECT MAX(time) AS ym
+        FROM t_sj_prisonerinfo_detail
+        WHERE JSON_VALID(json) = 1
+      )
+      SELECT
+        COALESCE(
+          CASE p.inmates_type
+            WHEN 1 THEN '普通管理'
+            WHEN 2 THEN '重点/严格管理'
+            WHEN 3 THEN '特殊管理'
+          END,
+          '未分级'
+        ) AS 管理级别,
+        COUNT(*) AS 考核人数,
+        SUM(CAST(JSON_UNQUOTE(JSON_EXTRACT(d.json, '$.locationRecord')) AS UNSIGNED)) AS 定位记录总数,
+        SUM(CAST(JSON_UNQUOTE(JSON_EXTRACT(d.json, '$.locationWalk')) AS UNSIGNED)) AS 实地走访总数,
+        SUM(CAST(JSON_UNQUOTE(JSON_EXTRACT(d.json, '$.faceReport')) AS UNSIGNED)) AS 当面报告总数,
+        SUM(CAST(JSON_UNQUOTE(JSON_EXTRACT(d.json, '$.healthExam')) AS UNSIGNED)) AS 心理测试总数
+      FROM t_sj_prisonerinfo_detail d
+      INNER JOIN 最新月份 m ON d.time = m.ym
+      INNER JOIN t_sj_prisonerinfo p ON d.prisoner_id = p.id
+      WHERE JSON_VALID(d.json) = 1
+      GROUP BY 管理级别
+      ORDER BY 考核人数 DESC
+      LIMIT 20
+
+  # ==================== 五、否定与差集 NOT EXISTS（4 条） ====================
+  - question: "统计当前在矫但从未请过假的人员按区县分布人数"
+    tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo", "t_sj_leave_record"]
+    tags: ["negation_not_exists", "multi_join"]
+    sql_pattern: "主档过滤在矫，用 NOT EXISTS 排除在 t_sj_leave_record(`delete`=0 AND status=0) 有记录者"
+    sql: |
+      SELECT
+        COALESCE(s.org_area, '未归属区') AS 区县,
+        COUNT(*) AS 从未请假人数
+      FROM t_sj_prisonerinfo p
+      LEFT JOIN t_sfdn_prisonerinfo s
+        ON p.id = s.prisonerinfo_id AND s.del = 0
+      WHERE p.is_del = 0
+        AND p.correction_status = '11'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM t_sj_leave_record l
+          WHERE l.prisoner_id = p.id
+            AND l.`delete` = 0
+            AND l.status = 0
+        )
+      GROUP BY 区县
+      ORDER BY 从未请假人数 DESC
+      LIMIT 50
+
+  - question: "查询最近30天有定位监测记录且从未发生越界的在矫人员按区县统计"
+    tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo", "t_sj_localinfo_check"]
+    tags: ["negation_not_exists", "multi_join"]
+    sql_pattern: "EXISTS 确认有监测记录 + NOT EXISTS 排除越界记录，精准实现全勤无越界差集"
+    sql: |
+      SELECT
+        COALESCE(s.org_area, '未归属区') AS 区县,
+        COUNT(*) AS 无越界人数
+      FROM t_sj_prisonerinfo p
+      LEFT JOIN t_sfdn_prisonerinfo s
+        ON p.id = s.prisonerinfo_id AND s.del = 0
+      WHERE p.is_del = 0
+        AND p.correction_status = '11'
+        AND EXISTS (
+          SELECT 1
+          FROM t_sj_localinfo_check c
+          WHERE c.prisonerinfo_id = p.id
+            AND c.status = 0
+            AND c.time >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM t_sj_localinfo_check c2
+          WHERE c2.prisonerinfo_id = p.id
+            AND c2.status = 0
+            AND c2.time >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
+            AND c2.out_city = 1
+        )
+      GROUP BY 区县
+      ORDER BY 无越界人数 DESC
+      LIMIT 50
+
+  - question: "统计当前在矫但既没有实地走访记录也没有个别谈话记录的人数及各区分布"
+    tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo", "t_sj_visit_report", "t_sj_talk_record"]
+    tags: ["negation_not_exists", "multi_join", "cross_domain"]
+    sql_pattern: "双 NOT EXISTS 分别排除走访(isDel=0)与个别谈话(id_delete=0)记录"
+    sql: |
+      SELECT
+        COALESCE(s.org_area, '未归属区') AS 区县,
+        COUNT(*) AS 未走访且未谈话人数
+      FROM t_sj_prisonerinfo p
+      LEFT JOIN t_sfdn_prisonerinfo s
+        ON p.id = s.prisonerinfo_id AND s.del = 0
+      WHERE p.is_del = 0
+        AND p.correction_status = '11'
+        AND NOT EXISTS (
+          SELECT 1 FROM t_sj_visit_report v
+          WHERE v.prisoner_id = p.id AND v.isDel = 0
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM t_sj_talk_record t
+          WHERE t.prisoner_id = p.id AND t.id_delete = 0
+        )
+      GROUP BY 区县
+      ORDER BY 未走访且未谈话人数 DESC
+      LIMIT 50
+
+  - question: "查询当前在矫对象中从未上传过心理咨询报告的按管理级别分布人数"
+    tables: ["t_sj_prisonerinfo", "t_sj_psychological_counseling_report"]
+    tags: ["negation_not_exists", "dict_decode"]
+    sql_pattern: "主档 NOT EXISTS 排除 t_sj_psychological_counseling_report(del=0)"
+    sql: |
+      SELECT
+        COALESCE(
+          CASE p.inmates_type
+            WHEN 1 THEN '普通管理'
+            WHEN 2 THEN '重点/严格管理'
+            WHEN 3 THEN '特殊管理'
+          END,
+          '未分级'
+        ) AS 管理级别,
+        COUNT(*) AS 未上传心理报告人数
+      FROM t_sj_prisonerinfo p
+      WHERE p.is_del = 0
+        AND p.correction_status = '11'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM t_sj_psychological_counseling_report r
+          WHERE r.prisoner_id = p.id AND r.del = 0
+        )
+      GROUP BY 管理级别
+      ORDER BY 未上传心理报告人数 DESC
+      LIMIT 20
+
+  # ==================== 六、个人综合查询与近 N 天明细（4 条） ====================
+  - question: "查询某在矫对象最近7天的每日定位打卡、缺卡、超时与越界情况"
+    tables: ["t_sj_prisonerinfo", "t_sj_localinfo_check"]
+    tags: ["person_detail", "multi_join"]
+    sql_pattern: "按矫正对象精确 ID 或在矫条件关联 t_sj_localinfo_check，输出最近 7 天中文状态明细"
+    sql: |
+      SELECT
+        p.SQJZRYBH AS 矫正编号,
+        c.time AS 监测日期,
+        CASE WHEN c.submit = 1 THEN '已达标' ELSE '存在缺卡' END AS 打卡状态,
+        CASE WHEN c.out_time = 1 THEN '是' ELSE '否' END AS 是否超时,
+        CASE WHEN c.out_city = 1 THEN '是' ELSE '否' END AS 是否越界,
+        CONCAT_WS('/',
+          CASE WHEN c.index_0_submit = 1 THEN '时段1已打' ELSE '时段1未打' END,
+          CASE WHEN c.index_1_submit = 1 THEN '时段2已打' ELSE '时段2未打' END,
+          CASE WHEN c.index_2_submit = 1 THEN '时段3已打' ELSE '时段3未打' END
+        ) AS 三时段详情
+      FROM t_sj_prisonerinfo p
+      INNER JOIN t_sj_localinfo_check c ON p.id = c.prisonerinfo_id
+      WHERE p.is_del = 0
+        AND p.correction_status = '11'
+        AND c.time >= DATE_SUB(CURDATE(), INTERVAL 7 DAY)
+      ORDER BY c.time DESC, p.id ASC
+      LIMIT 50
+
+  - question: "查询在矫人员基本信息、所属区县司法所、罪名及最新实时定位时间"
+    tables: ["t_sj_prisonerinfo", "t_sfdn_prisonerinfo", "t_sj_terminal_dict", "t_sj_localinfo_real_time"]
+    tags: ["person_detail", "multi_join", "dict_decode"]
+    sql_pattern: "主档关联司法大脑表(区所)、字典表(罪名)、实时定位表(最新定位时间)，全中文输出"
+    sql: |
+      SELECT
+        p.SQJZRYBH AS 矫正编号,
+        COALESCE(s.org_area, '未归属区') AS 区县,
+        COALESCE(s.org_name, p.JZJGSZSFS) AS 司法所,
+        COALESCE(d.name, p.charge, '未填写') AS 罪名,
+        COALESCE(
+          CASE p.inmates_type
+            WHEN 1 THEN '普通管理'
+            WHEN 2 THEN '重点/严格管理'
+            WHEN 3 THEN '特殊管理'
+          END,
+          '未分级'
+        ) AS 管理级别,
+        r.time AS 最新定位时间
+      FROM t_sj_prisonerinfo p
+      LEFT JOIN t_sfdn_prisonerinfo s
+        ON p.id = s.prisonerinfo_id AND s.del = 0
+      LEFT JOIN t_sj_terminal_dict d
+        ON d.type = 'ZM' AND d.code = p.charge
+      LEFT JOIN t_sj_localinfo_real_time r
+        ON p.id = r.prisonerinfo_id AND r.del = 0
+      WHERE p.is_del = 0 AND p.correction_status = '11'
+      ORDER BY r.time DESC
+      LIMIT 30
+
+  - question: "查询近期请假外出明细及单次请假时长（小时）"
+    tables: ["t_sj_leave_record", "t_sj_prisonerinfo", "t_sj_terminal_dict"]
+    tags: ["person_detail", "leave_duration", "dict_decode"]
+    sql_pattern: "请假表(`delete`=0)关联主档与 QJLX 字典，用 TIMESTAMPDIFF 精确计算请假小时数"
+    sql: |
+      SELECT
+        COALESCE(p.SQJZRYBH, l.sqjzrybh) AS 矫正编号,
+        COALESCE(NULLIF(TRIM(l.leave_type), ''), '未分类') AS 外出类别,
+        COALESCE(d.name, '未填事由') AS 省厅请假事由,
+        l.start_time AS 开始时间,
+        l.end_time AS 结束时间,
+        ROUND(TIMESTAMPDIFF(MINUTE, l.start_time, l.end_time) / 60.0, 2) AS 请假时长_小时,
+        CASE l.leave_status
+          WHEN 1 THEN '请假中'
+          WHEN 2 THEN '已销假'
+          ELSE '未知'
+        END AS 请假状态
+      FROM t_sj_leave_record l
+      LEFT JOIN t_sj_prisonerinfo p ON l.prisoner_id = p.id
+      LEFT JOIN t_sj_terminal_dict d ON d.type = 'QJLX' AND d.code = l.type
+      WHERE l.`delete` = 0 AND l.status = 0
+      ORDER BY l.start_time DESC
+      LIMIT 30
+
+  - question: "查询在矫对象最近3个月的个人月度考核达标状态与核心时长明细"
+    tables: ["t_sj_prisonerinfo", "t_sj_prisonerinfo_detail"]
+    tags: ["person_detail", "json_kpi"]
+    sql_pattern: "主档关联考核明细，提取最近 3 个月 studyTime/serviceTime/locationRecord 与总达标状态"
+    sql: |
+      SELECT
+        p.SQJZRYBH AS 矫正编号,
+        d.time AS 月份,
+        CASE WHEN d.pass = 1 THEN '达标' ELSE '未达标' END AS 考核结果,
+        CAST(JSON_UNQUOTE(JSON_EXTRACT(d.json, '$.studyTime')) AS DECIMAL(10, 2)) AS 学习时长,
+        CAST(JSON_UNQUOTE(JSON_EXTRACT(d.json, '$.serviceTime')) AS DECIMAL(10, 2)) AS 社区服务时长,
+        CAST(JSON_UNQUOTE(JSON_EXTRACT(d.json, '$.locationRecord')) AS UNSIGNED) AS 定位次数,
+        CAST(JSON_UNQUOTE(JSON_EXTRACT(d.json, '$.locationWalk')) AS UNSIGNED) AS 实地走访次数
+      FROM t_sj_prisonerinfo p
+      INNER JOIN t_sj_prisonerinfo_detail d ON p.id = d.prisoner_id
+      WHERE p.is_del = 0
+        AND p.correction_status = '11'
+        AND d.time >= DATE_FORMAT(DATE_SUB(CURDATE(), INTERVAL 3 MONTH), '%Y-%m')
+        AND JSON_VALID(d.json) = 1
+      ORDER BY d.time DESC, 学习时长 DESC
+      LIMIT 50
+
+  # ==================== 七、历史解矫、状态变更与执行地变更（3 条） ====================
+  - question: "统计已解矫、移出和终止矫正的历史减少人员按结束类型的人数与占比"
+    tables: ["t_sj_prisonerinfo"]
+    tags: ["historical_release", "window_topn"]
+    sql_pattern: "历史减少必须过滤 is_del=1（不可写 is_del=0），并将 end_type 英文枚举映射为中文"
+    sql: |
+      WITH 减少汇总 AS (
+        SELECT
+          CASE end_type
+            WHEN 'NORMAL_EXPIRE' THEN '正常期满解矫'
+            WHEN 'TRANSFER' THEN '移出'
+            WHEN 'TERMINATE' THEN '终止矫正'
+            ELSE '其他减少'
+          END AS 结束类型,
+          COUNT(*) AS 人数
+        FROM t_sj_prisonerinfo
+        WHERE is_del = 1
+        GROUP BY 结束类型
+      )
+      SELECT
+        结束类型,
+        人数,
+        ROUND(人数 * 100.0 / SUM(人数) OVER (), 2) AS 占比
+      FROM 减少汇总
+      ORDER BY 人数 DESC
+      LIMIT 20
+
+  - question: "统计矫正状态变更申请按变更类型和审批状态的分布"
+    tables: ["t_sj_status_change_apply"]
+    tags: ["historical_release", "dict_decode"]
+    sql_pattern: "过滤 del=0，将 apply_type 与 approval_status 英文枚举全量映射为中文"
+    sql: |
+      SELECT
+        CASE apply_type
+          WHEN 'TRANSFER' THEN '移出'
+          WHEN 'SUSPEND' THEN '中止矫正'
+          WHEN 'TERMINATE' THEN '终止矫正'
+          ELSE '其他变更'
+        END AS 变更类型,
+        CASE approval_status
+          WHEN 'APPROVED' THEN '已通过'
+          WHEN 'WITHDRAWN' THEN '已撤回'
+          WHEN 'SOCIAL_PENDING' THEN '社矫待审'
+          WHEN 'SOCIAL_REJECTED' THEN '社矫驳回'
+          WHEN 'RECEIVE_PENDING' THEN '接收方待审'
+          WHEN 'RECEIVE_REJECTED' THEN '接收方驳回'
+          ELSE '其他状态'
+        END AS 审批状态,
+        COUNT(*) AS 申请数
+      FROM t_sj_status_change_apply
+      WHERE del = 0
+      GROUP BY 变更类型, 审批状态
+      ORDER BY 变更类型 ASC, 申请数 DESC
+      LIMIT 50
+
+  - question: "统计执行地变更申请按变更范围和是否跨省的分布情况"
+    tables: ["t_sj_terminal_superviseplace_change"]
+    tags: ["historical_release", "dict_decode"]
+    sql_pattern: "过滤 del=0，将 change_scope 英文枚举与 trans_province 映射为中文"
+    sql: |
+      SELECT
+        CASE change_scope
+          WHEN 'CITY_IN' THEN '市内变更'
+          WHEN 'CITY_IN_DISTRICT' THEN '区内变更'
+          WHEN 'CITY_OUT' THEN '省内跨市'
+          WHEN 'PROVINCE_OUT' THEN '跨省变更'
+          ELSE '未分类'
+        END AS 变更范围,
+        CASE trans_province
+          WHEN 1 THEN '跨省'
+          ELSE '省内'
+        END AS 是否跨省,
+        COUNT(*) AS 申请数,
+        SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END) AS 已推送省厅数
+      FROM t_sj_terminal_superviseplace_change
+      WHERE del = 0
+      GROUP BY 变更范围, 是否跨省
+      ORDER BY 申请数 DESC
+      LIMIT 20
+
+  # ==================== 八、请假时长、定位大表护栏与审批/外呼专项（3 条） ====================
+  - question: "统计请假外出按外出类别和请假状态的次数、平均请假时长和累计请假时长"
+    tables: ["t_sj_leave_record"]
+    tags: ["leave_duration", "dict_decode"]
+    sql_pattern: "反引号转义保留字 `delete`=0，用 TIMESTAMPDIFF(MINUTE, start_time, end_time)/60.0 算准确小时数"
+    sql: |
+      SELECT
+        COALESCE(NULLIF(TRIM(leave_type), ''), '未分类') AS 外出类别,
+        CASE leave_status
+          WHEN 1 THEN '请假中'
+          WHEN 2 THEN '已销假'
+          ELSE '未知'
+        END AS 请假状态,
+        COUNT(*) AS 请假次数,
+        ROUND(AVG(TIMESTAMPDIFF(MINUTE, start_time, end_time) / 60.0), 2) AS 平均请假时长_小时,
+        ROUND(SUM(TIMESTAMPDIFF(MINUTE, start_time, end_time) / 60.0), 2) AS 累计请假时长_小时
+      FROM t_sj_leave_record
+      WHERE `delete` = 0 AND status = 0
+      GROUP BY 外出类别, 请假状态
+      ORDER BY 请假次数 DESC
+      LIMIT 50
+
+  - question: "统计2026年11月以来定位明细的有效率、市越界次数、区越界次数以及IP与GPS不一致次数"
+    tables: ["t_sj_localinfo"]
+    tags: ["time_trend", "cross_domain"]
+    sql_pattern: "大表 t_sj_localinfo 强制带 time 索引时间范围条件与 del=0，防止 89 万行全表扫描"
+    sql: |
+      SELECT
+        DATE_FORMAT(time, '%Y-%m') AS 月份,
+        COUNT(*) AS 定位总次数,
+        SUM(CASE WHEN effective = 1 THEN 1 ELSE 0 END) AS 有效定位次数,
+        ROUND(SUM(CASE WHEN effective = 1 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 2) AS 有效率,
+        SUM(CASE WHEN is_out_city = 1 THEN 1 ELSE 0 END) AS 市越界次数,
+        SUM(CASE WHEN is_out_area = 1 THEN 1 ELSE 0 END) AS 区越界次数,
+        SUM(CASE WHEN ip_equal_gps = 0 THEN 1 ELSE 0 END) AS IP与GPS不匹配次数
+      FROM t_sj_localinfo
+      WHERE del = 0
+        AND time >= '2026-11-01 00:00:00'
+        AND time < '2027-01-01 00:00:00'
+      GROUP BY 月份
+      ORDER BY 月份 DESC
+      LIMIT 12
+
+  - question: "按司法所统计对矫正对象的外呼提醒次数及补交定位回执率"
+    tables: ["t_sj_outbound_personal"]
+    tags: ["cross_domain"]
+    sql_pattern: "外呼表过滤 type=0（矫正对象），不按 personal_id 关联主档，直接按 dept_name 汇总外呼与回执"
+    sql: |
+      SELECT
+        COALESCE(NULLIF(TRIM(dept_name), ''), dept_code, '未知司法所') AS 司法所,
+        COUNT(*) AS 外呼总次数,
+        SUM(CASE WHEN local_info_id IS NOT NULL THEN 1 ELSE 0 END) AS 补交定位次数,
+        ROUND(
+          SUM(CASE WHEN local_info_id IS NOT NULL THEN 1 ELSE 0 END) * 100.0
+          / NULLIF(COUNT(*), 0),
+          2
+        ) AS 定位回执率
+      FROM t_sj_outbound_personal
+      WHERE type = 0
+      GROUP BY 司法所
+      ORDER BY 外呼总次数 DESC
+      LIMIT 30
