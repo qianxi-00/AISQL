@@ -88,7 +88,7 @@ business_rules:
     title: "请假双表与时长核算规范（高危：duration 含中文单位）"
     rule: |
       管理后台请假主表为 t_sj_leave_record（87 行），一体机请假表为 t_sjytj_leave_record（93 行），两表软删除列均为保留字 `delete`；
-      t_sj_leave_record.leave_type 实际取值为 '普通外出'、'经常性跨市'、''（与注释“事假、病假、其它”不符）；
+      t_sj_leave_record.leave_type 实际已直接存储中文外出/请假类别（如 '普通外出'、'经常性跨市'、''），严禁将 leave_type 或 type 与 t_sj_terminal_dict 做 INNER JOIN（会导致 0 行！）；若需关联省厅请假事由字典（type='QJLX'，对应 t_sj_leave_record.type 列）或兜底翻译，仅允许使用 LEFT JOIN t_sj_terminal_dict d ON d.type = 'QJLX' AND d.code = lr.type 并用 COALESCE(d.name, NULLIF(TRIM(lr.leave_type), ''), '未分类') 输出中文名称；
       t_sj_leave_record.duration 存为带中文单位的混合字符串（如 '192小时'、'0.1小时'、'120分钟'、'45分钟'），并非纯数字！
       核算请假时长排行或数值聚合时，优先使用 ROUND(TIMESTAMPDIFF(MINUTE, start_time, end_time) / 60.0, 2) 计算请假小时数（配合 start_time IS NOT NULL AND end_time IS NOT NULL），严禁对 duration 使用纯数字 REGEXP 过滤（否则将过滤掉全部记录返回 0 行）。
 
@@ -892,8 +892,8 @@ tables:
     core_columns:
       - { name: id, type: int, comment: "主键" }
       - { name: prisoner_id, type: int, comment: "矫正对象ID" }
-      - { name: leave_type, type: "varchar(20)", comment: "外出类别（实测取值：'普通外出','经常性跨市',''）", examples: ["普通外出(38)", "经常性跨市(34)", "''(15)"] }
-      - { name: type, type: "varchar(1)", comment: "省厅请假事由码（字典 QJLX：1就医,2就学,3诉讼,4家事/工作）" }
+      - { name: leave_type, type: "varchar(20)", comment: "外出类别（已直接存储中文：'普通外出','经常性跨市',''；严禁与 t_sj_terminal_dict 做 INNER JOIN 导致 0 行，如需字典兜底仅允许 LEFT JOIN + COALESCE(d.name, NULLIF(TRIM(lr.leave_type), ''), '未分类')）", examples: ["普通外出(38)", "经常性跨市(34)", "''(15)"] }
+      - { name: type, type: "varchar(1)", comment: "省厅请假事由码（字典 QJLX：1就医,2就学,3诉讼,4家事/工作；可能为空或未命中，关联 t_sj_terminal_dict 严禁 INNER JOIN，必须用 LEFT JOIN + COALESCE(d.name, NULLIF(TRIM(lr.leave_type), ''), '未分类')）" }
       - { name: leave_status, type: "tinyint(1)", comment: "请假状态：0未知, 1请假中, 2已销假", examples: ["2(75)", "1(12)"] }
       - { name: status, type: "tinyint(1)", comment: "记录状态：0正常, 1撤销" }
       - { name: duration, type: "varchar(30)", comment: "请假时长展示文本（含中文单位且混存小时与分钟，非纯数字；时长排行/聚合优先用 TIMESTAMPDIFF(MINUTE, start_time, end_time) / 60.0，严禁纯数字 REGEXP 过滤）", examples: ["192小时", "0.1小时", "120分钟", "45分钟"] }

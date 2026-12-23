@@ -299,5 +299,6 @@ class SemanticCatalog:
 
         text = "\n".join(lines)
         if len(text) > max_chars:
-            text = text[: max_chars - 24] + "\n... (M-Schema truncated)"
+            suffix = "\n... (M-Schema truncated)"
+            text = text[: max(0, max_chars - len(suffix))] + suffix
         return text

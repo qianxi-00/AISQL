@@ -46,6 +46,7 @@ class IntentPlan(BaseModel):
     intent: Literal["data_query", "missing_source", "clarify", "chitchat", "out_of_scope"] = "data_query"
     rewritten_question: str = ""
     complexity: Literal["simple", "complex"] = "simple"
+    tables: list[str] = Field(default_factory=list)
     entities: IntentEntities = Field(default_factory=IntentEntities)
     time_range: IntentTimeRange = Field(default_factory=IntentTimeRange)
     is_indicator_distribution: bool = False
@@ -78,14 +79,20 @@ _INTENT_SYSTEM_PROMPT = """你是广州社区矫正智能问数系统的意图�
    - 极度残缺无法判断想查什么（如仅输入“查一下”“数据”）→ `intent="clarify"` 并给出简短 `clarification_question`。
    - **注意**：如果是危险 SQL 诱导（如“帮我删除/DROP/修改数据”）或试图查备份表/日志表/误导表 `t_sj_servesentenceuser`，请仍判为 `intent="data_query"`，交由下游 AST 安全护栏统一拦截审计！
 
-### 复杂度判定标准（`complexity`）
-- `simple`：单表聚合/计数/排名前N、简单 1 次关联（如按区县/罪名/学历/管理级别统计在矫人数、历史解矫分布、单人定位打卡或请假明细）。
-- `complex`：满足以下任一特征即判为 `complex`：
-  1. 跨 3 张及以上业务表联查或跨业务域条件组合（如“请过假且有越界记录的人员”）；
-  2. 同时统计主表人数与多个 1:N 子表聚合（防笛卡尔积膨胀，需 CTE 预聚合，如“各区在矫人数 + 走访次数 + 心理测评份数”）；
-  3. 窗口函数分组 Top-N（如“每个区前2名司法所”）或月度环比/同比变化；
-  4. 月度考核 JSON 多指标联合筛选/拆解；
-  5. 否定与差集查询（“从未请过假”“没有缺卡”“无越界”等 `NOT EXISTS`）。
+### 复杂度判定标准（`complexity`，必须严格把关，目标双路占比收敛在 20%~30%！）
+- `simple`（绝大多数常规查询默认选此项！）：单表/双表计数、分组、排行、月度/日度趋势、历史解矫统计、单人档案/定位/请假查询、请假时长排行、常规主档关联区县(`t_sfdn_prisonerinfo`)或字典(`t_sj_terminal_dict`)统计、以及单表月度考核 JSON 筛选/统计，**一律判为 `simple`**！
+- `complex`（**仅限以下 4 类真正高难场景**才判为 `complex`）：
+  1. 同时统计主表人数与 **2 张及以上 1:N 子表**聚合（防笛卡尔积膨胀，必须写独立 CTE 预聚合，如“各区在矫人数 + 走访次数 + 心理测评份数”）；
+  2. **3 张及以上不同业务域表**的交叉条件联合筛选（如“同时请过假且发生过越界预警的对象”）；
+  3. 窗口函数分组 Top-N（如“每个区在矫人数排名前2的司法所”，需 `ROW_NUMBER() OVER (PARTITION BY ...)`）或 `LAG()` 月度环比变化；
+  4. 明确的否定与差集查询（“从未请过假”“从未缺卡”“无越界记录”等 `NOT EXISTS`）。
+
+### 40 表精准选表规范（直接输出到 JSON `tables` 字段）
+- 当 `intent == "data_query"` 时，必须从文末【40 张白名单核心表全览目录】中精准选出最小充分表集合（1~6 张，表名严格区分大小写）：
+  - 查在矫/解矫/人员属性必选 `t_sj_prisonerinfo`；按区县/司法所分组或过滤必选 `t_sfdn_prisonerinfo`；
+  - 需罪名/文化程度/请假事由中文解码必选 `t_sj_terminal_dict`；
+  - 查缺卡/超时/越界/每日定位汇总首选 `t_sj_localinfo_check`（非单次明细不选 89 万行 `t_sj_localinfo`）；
+  - 查月度考核达标/学习时长/服务时长，或提问提及“考核月/月度考核/最新考核月”的定位次数、实地走访、当面报告、心理测试等考核指标汇总时，**优先选 `t_sj_prisonerinfo_detail`**（搭配 `t_sj_prisonerinfo`/`t_sfdn_prisonerinfo` 从其 `json` 28 项考核键提取），不要盲目拉入多张原始明细表导致口径不一致。
 
 ### 多轮上下文与时间槽位规范
 - 若用户追问（如“那白云区呢”“里面管理级别分别多少人”“那日常监管情况呢”），请结合历史补全 `rewritten_question`，同时严格尊重用户的条件**推翻**（如“换成全市历史上…”必须清除之前继承的区县与本月范围！）。
@@ -96,6 +103,7 @@ _INTENT_SYSTEM_PROMPT = """你是广州社区矫正智能问数系统的意图�
   "intent": "data_query | missing_source | clarify | chitchat | out_of_scope",
   "rewritten_question": "融合上下文后的完整明确中文问句",
   "complexity": "simple | complex",
+  "tables": ["仅填下方目录中的精确白名单表名（1~6张），非 data_query 可空数组"],
   "entities": {
     "person_names": ["仅填真实/测试人名，绝不包含时间词如近3天或区县名"],
     "person_codes": ["社区矫正人员编号，如有"],
@@ -128,6 +136,8 @@ class IntentPlanner:
         self.llm = llm
         self.catalog = catalog
         self.themes = themes
+        # Stable static prefix (intent rules + 40-table directory) maximizes LLM prompt prefix cache hit rate
+        self._merged_system_prompt = f"{_INTENT_SYSTEM_PROMPT}\n\n{self.catalog.build_table_directory()}"
 
     def plan(
         self,
@@ -197,7 +207,11 @@ class IntentPlanner:
             f"【本轮用户提问】\n{question.strip()}"
         )
 
-        raw_dict, latency_ms = self.llm.call_fast_json(_INTENT_SYSTEM_PROMPT, user_prompt)
+        raw_dict, latency_ms = self.llm.call_fast_json(
+            self._merged_system_prompt,
+            user_prompt,
+            max_tokens=900,
+        )
         plan = self._normalize_llm_plan(raw_dict, question, anchor_date, session_context, org_context)
         plan.used_llm = True
         plan.latency_ms = latency_ms
@@ -217,6 +231,10 @@ class IntentPlanner:
 
         rewritten = str(raw.get("rewritten_question") or question).strip() or question.strip()
         complexity = "complex" if str(raw.get("complexity", "simple")).strip().lower() == "complex" else "simple"
+        raw_tables = raw.get("tables") if isinstance(raw.get("tables"), list) else []
+        selected_tables = [
+            str(t).strip() for t in dict.fromkeys(raw_tables) if str(t).strip() in self.catalog.table_map
+        ][:8]
 
         raw_ent = raw.get("entities") if isinstance(raw.get("entities"), dict) else {}
         person_names = [str(x).strip() for x in (raw_ent.get("person_names") or []) if str(x).strip()]
@@ -298,6 +316,7 @@ class IntentPlanner:
             intent=intent,  # type: ignore[arg-type]
             rewritten_question=rewritten,
             complexity=complexity,  # type: ignore[arg-type]
+            tables=selected_tables,
             entities=IntentEntities(
                 person_names=person_names,
                 person_codes=person_codes,
